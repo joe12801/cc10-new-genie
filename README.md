@@ -116,6 +116,15 @@ App 用 root 读 logcat，需在 Magisk 中为该应用 uid 授权 root（或 `m
 - 音色：`tts_voice`（如 `zh-CN-YunxiNeural` 男声）。
 - genie 静音重置周期：`AssistantService.startMuteLoop()` 的 `sleep`。
 
+## 唤醒应答（本地「我在」）
+
+genie 自己的「我在」被静音后，唤醒会没有声音反馈。App 监听 logcat 中 `VadStateMachine` 的
+`dirty=天猫精灵`，一旦检测到唤醒词就用 `SoundPool` 立即播放本地 `wake.wav`（「我在」），走 `STREAM_ALARM`，低延迟。
+
+- 音频资产：`app/wake.wav`（16kHz 单声道，edge-tts 生成「我在」后 ffmpeg 转 WAV）。
+- 部署时推到设备：`adb push app/wake.wav /data/data/com.cc10.assistant/files/wake.wav`。
+- 每次唤醒只应答一次（`wakeAcked` 去重），识别到完整查询后复位。
+
 ## 音乐播放（对接 MeowMusicServer）
 
 对接 [MeowMusicServer-multisource](https://github.com/joe12801/MeowMusicServer-multisource)（局域网多音源音乐服务器），语音点歌：

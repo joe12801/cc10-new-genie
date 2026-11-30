@@ -19,6 +19,10 @@ public class AssistantService extends Service {
     JSONObject cfg = new JSONObject();
     MediaPlayer mp;
     MusicPlayer music;
+    android.media.SoundPool wakePool;
+    int wakeSoundId;
+    volatile boolean wakeReady = false;
+    volatile boolean wakeAcked = false;
 
     public void onCreate() {
         super.onCreate();
@@ -27,8 +31,17 @@ public class AssistantService extends Service {
         startForeground(1, buildNotification("喊天猫精灵+问题即可对话"));
         applyAudio();
         music = new MusicPlayer(am, cfg("music_url", "http://192.168.2.221:2233"), cfg("music_token", ""));
+        wakePool = new android.media.SoundPool(2, AudioManager.STREAM_ALARM, 0);
+        wakePool.setOnLoadCompleteListener(new android.media.SoundPool.OnLoadCompleteListener() {
+            public void onLoadComplete(android.media.SoundPool sp, int sampleId, int status) { wakeReady = (status == 0); }
+        });
+        wakeSoundId = wakePool.load(getFilesDir() + "/wake.wav", 1);
         startLogcatReader();
         startMuteLoop();
+    }
+
+    void playWake() {
+        if (wakeReady) { try { wakePool.play(wakeSoundId, 1.0f, 1.0f, 1, 0, 1.0f); } catch (Exception ignored) {} }
     }
 
     void applyAudio() {
@@ -78,12 +91,17 @@ public class AssistantService extends Service {
         Thread t = new Thread(new Runnable() { public void run() {
             while (true) {
                 try {
-                    java.lang.Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "logcat -v time NativeClientCallback:V *:S"});
+                    java.lang.Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "logcat -v time NativeClientCallback:V VadStateMachine:V *:S"});
                     BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
                     String line;
                     String marker = "finish=1, asr=";
                     String lastSession = "";
                     while ((line = r.readLine()) != null) {
+                        if (line.contains("dirty=\u5929\u732b\u7cbe\u7075") && !wakeAcked) {
+                            wakeAcked = true;
+                            Log.i(TAG, "wake -> play ack");
+                            playWake();
+                        }
                         int idx = line.indexOf(marker);
                         if (idx >= 0) {
                             int start = idx + marker.length();
@@ -95,6 +113,7 @@ public class AssistantService extends Service {
                                 String sid = sidEnd > sidStart ? line.substring(sidStart, sidEnd).trim() : "";
                                 if (text.length() > 0 && !sid.equals(lastSession)) {
                                     lastSession = sid;
+                                    wakeAcked = false;
                                     Log.i(TAG, "asr: " + text);
                                     handle(text);
                                 }
