@@ -1,0 +1,29 @@
+# init.cc10root.rc — injected into the boot ramdisk's init.rc (imported near the top)
+#
+# On Tmall Genie CC10 (ailabs_s3 / MT8167) the stock adbd is customized: it accepts
+# the USB connection and authenticates, but refuses every shell/sync service
+# (`adb: error: closed`). It is gated by `persist.sys.adb.enabled` and the flag
+# file `/data/misc/adb/disabled`. The custom launcher has no Developer Options.
+# This script flips the gate at boot so you get a root adb shell.
+#
+# Runs as init/root. `exec u:r:magisk:s0` hops into Magisk's permissive domain.
+# From: github.com/lumentinker/cc10-mac-root (MIT)
+
+on post-fs-data
+    rm /data/misc/adb/disabled
+    exec u:r:magisk:s0 root -- /sbin/magisk resetprop ro.secure 0
+    exec u:r:magisk:s0 root -- /sbin/magisk resetprop ro.adb.secure 0
+    exec u:r:magisk:s0 root -- /sbin/magisk resetprop ro.debuggable 1
+
+on boot
+    write /sys/fs/selinux/enforce 0
+    exec u:r:magisk:s0 root -- /system/bin/toybox setenforce 0
+    setprop persist.sys.adb.enabled 1
+    setprop persist.sys.adb.root 1
+    setprop sys.adb.root 1
+    setprop service.adb.root 1
+    setprop sys.usb.config adb
+    setprop ctl.restart adbd
+
+on property:sys.usb.config=none
+    setprop sys.usb.config adb

@@ -1,0 +1,8 @@
+{
+  "llm_url": "http://YOUR_LLM_HOST:3065/v1/chat/completions",
+  "llm_key": "YOUR_OPENAI_COMPATIBLE_API_KEY",
+  "llm_model": "deepseek-v4.1-flash",
+  "tts_url": "http://YOUR_TTS_HOST:5050/tts",
+  "tts_voice": "zh-CN-XiaoxiaoNeural",
+  "system_prompt": "你是友好的中文语音助手，回答简洁口语化，适合朗读，尽量不超过100字，不要使用表情符号。"
+}

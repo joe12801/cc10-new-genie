@@ -1,0 +1,23 @@
+# secrets / local config
+config.json
+cc10_config.json
+ssh_run.py
+*.keystore
+*.jks
+
+# build artifacts
+app/build/
+*.apk
+*.dex
+*.class
+
+# models / toolchains (download separately)
+models/
+*.onnx
+*.tar.bz2
+*.aar
+jdk-*/
+bt/
+plat/
+sherpa-lib/
+*.zip
