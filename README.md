@@ -116,6 +116,14 @@ App 用 root 读 logcat，需在 Magisk 中为该应用 uid 授权 root（或 `m
 - 音色：`tts_voice`（如 `zh-CN-YunxiNeural` 男声）。
 - genie 静音重置周期：`AssistantService.startMuteLoop()` 的 `sleep`。
 
+## 多轮对话
+
+聊天带上下文记忆：`chatHistory` 保存最近 12 条消息（约 6 轮），每次连同系统提示一起发给大模型。
+
+- 仅聊天累积历史；点歌/播放控制不污染上下文。
+- 闲聊超过 5 分钟自动清空历史。
+- 说「换个话题 / 重新开始 / 清除记忆 / 忘记之前」手动重置。
+
 ## 唤醒应答（本地「我在」）
 
 genie 自己的「我在」被静音后，唤醒会没有声音反馈。App 监听 logcat 中 `VadStateMachine` 的

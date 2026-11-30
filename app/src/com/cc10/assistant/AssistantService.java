@@ -23,6 +23,8 @@ public class AssistantService extends Service {
     int wakeSoundId;
     volatile boolean wakeReady = false;
     volatile boolean wakeAcked = false;
+    JSONArray chatHistory = new JSONArray();
+    long lastChatTime = 0;
 
     public void onCreate() {
         super.onCreate();
@@ -133,6 +135,11 @@ public class AssistantService extends Service {
         exec.submit(new Runnable() { public void run() {
             try {
                 Log.i(TAG, "query: " + text);
+                if (text.contains("换个话题") || text.contains("重新开始") || text.contains("清除记忆") || text.contains("忘记之前")) {
+                    chatHistory = new JSONArray();
+                    speak("好的，我们重新开始。");
+                    return;
+                }
                 if (isControl(text)) { doControl(text); return; }
                 if (isMusic(text)) { handleMusic(text); return; }
                 boolean wasPlaying = music.isPlaying();
@@ -233,11 +240,15 @@ public class AssistantService extends Service {
         String sys = cfg("system_prompt", "你是友好的中文语音助手，回答简洁口语化，适合朗读，尽量不超过100字。");
         String now = new java.text.SimpleDateFormat("yyyy年MM月dd日 EEEE HH:mm", java.util.Locale.CHINA).format(new java.util.Date());
         sys = sys + " 当前时间：" + now + "。";
+        if (System.currentTimeMillis() - lastChatTime > 300000) chatHistory = new JSONArray();
+        lastChatTime = System.currentTimeMillis();
+        chatHistory.put(new JSONObject().put("role", "user").put("content", text));
+        trimHistory();
         JSONObject body = new JSONObject();
         body.put("model", model);
         JSONArray msgs = new JSONArray();
         msgs.put(new JSONObject().put("role", "system").put("content", sys));
-        msgs.put(new JSONObject().put("role", "user").put("content", text));
+        for (int i = 0; i < chatHistory.length(); i++) msgs.put(chatHistory.get(i));
         body.put("messages", msgs);
         body.put("max_tokens", 400);
         body.put("enable_thinking", false);
@@ -252,7 +263,14 @@ public class AssistantService extends Service {
         InputStream is = c.getInputStream();
         String resp = readAll(is); is.close();
         JSONObject j = new JSONObject(resp);
-        return j.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content");
+        String reply = j.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content");
+        chatHistory.put(new JSONObject().put("role", "assistant").put("content", reply));
+        trimHistory();
+        return reply;
+    }
+
+    void trimHistory() {
+        while (chatHistory.length() > 12) chatHistory.remove(0);
     }
 
     void speak(String text) throws Exception {
