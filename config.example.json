@@ -4,5 +4,7 @@
   "llm_model": "deepseek-v4.1-flash",
   "tts_url": "http://YOUR_TTS_HOST:5050/tts",
   "tts_voice": "zh-CN-XiaoxiaoNeural",
+  "music_url": "http://YOUR_MUSIC_HOST:2233",
+  "music_token": "YOUR_MEOWMUSIC_DEVICE_TOKEN",
   "system_prompt": "你是友好的中文语音助手，回答简洁口语化，适合朗读，尽量不超过100字，不要使用表情符号。"
 }

@@ -116,6 +116,22 @@ App 用 root 读 logcat，需在 Magisk 中为该应用 uid 授权 root（或 `m
 - 音色：`tts_voice`（如 `zh-CN-YunxiNeural` 男声）。
 - genie 静音重置周期：`AssistantService.startMuteLoop()` 的 `sleep`。
 
+## 音乐播放（对接 MeowMusicServer）
+
+对接 [MeowMusicServer-multisource](https://github.com/joe12801/MeowMusicServer-multisource)（局域网多音源音乐服务器），语音点歌：
+
+| 说法 | 行为 |
+|---|---|
+| 「我想听周杰伦的晴天」 | 大模型解析出 song/singer → `GET /stream_pcm?song=&singer=` 取 `audio_url` → 播放 |
+| 「我想听周杰伦的歌单」 | 大模型列出该歌手 10 首代表作歌名 → 逐首 `/stream_pcm` 连播 |
+| 「播放我喜欢的」 | 带设备 token 调 `/api/user/playlists` 取「我喜欢」歌单连播 |
+| 「下一首 / 上一首 / 暂停 / 继续播放 / 停止」 | 播放控制 |
+
+- 音乐与 TTS 都走独立的 `STREAM_ALARM`，不受 genie 静音影响。
+- 聊天时自动暂停音乐，回答完毕恢复。
+- 单曲无需鉴权；歌单/收藏需要在 `config.json` 填 `music_token`（MeowMusicServer 的设备 token，见其 `devices.json` 或网页端绑定设备后 `/api/esp32/sync`）。
+- 意图解析用大模型输出 JSON（`type=song/playlist/favorite`），点歌单时由大模型直接生成歌名列表，绕开服务器搜索接口。
+
 ## 依赖与边界
 
 - 需要一台常开服务器跑大模型 API 与 edge-tts（本项目两者都放同一台 NAS）。

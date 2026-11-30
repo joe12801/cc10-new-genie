@@ -18,6 +18,7 @@ public class AssistantService extends Service {
     ExecutorService exec = Executors.newSingleThreadExecutor();
     JSONObject cfg = new JSONObject();
     MediaPlayer mp;
+    MusicPlayer music;
 
     public void onCreate() {
         super.onCreate();
@@ -25,6 +26,7 @@ public class AssistantService extends Service {
         loadConfig();
         startForeground(1, buildNotification("喊天猫精灵+问题即可对话"));
         applyAudio();
+        music = new MusicPlayer(am, cfg("music_url", "http://192.168.2.221:2233"), cfg("music_token", ""));
         startLogcatReader();
         startMuteLoop();
     }
@@ -112,14 +114,97 @@ public class AssistantService extends Service {
         exec.submit(new Runnable() { public void run() {
             try {
                 Log.i(TAG, "query: " + text);
+                if (isControl(text)) { doControl(text); return; }
+                if (isMusic(text)) { handleMusic(text); return; }
+                boolean wasPlaying = music.isPlaying();
+                if (wasPlaying) music.pause();
                 String reply = askLLM(text);
                 Log.i(TAG, "reply: " + reply);
                 speak(reply);
+                if (wasPlaying) music.resume();
             } catch (Exception e) {
                 Log.e(TAG, "handle", e);
                 try { speak("抱歉，出错了。"); } catch (Exception ignored) {}
             }
         }});
+    }
+
+    boolean isControl(String t) {
+        return t.contains("停止") || t.contains("暂停") || t.contains("下一首") || t.contains("上一首")
+                || t.contains("继续播放") || t.contains("别唱了") || t.contains("关闭音乐");
+    }
+
+    void doControl(String t) {
+        if (t.contains("下一首")) { music.next(); }
+        else if (t.contains("上一首")) { music.prev(); }
+        else if (t.contains("继续播放")) { music.resume(); }
+        else if (t.contains("暂停")) { music.pause(); }
+        else { music.stop(); }
+    }
+
+    boolean isMusic(String t) {
+        return t.contains("听") || t.contains("播放") || t.contains("歌单") || t.contains("来一首")
+                || t.contains("放一首") || t.contains("音乐") || t.contains("的歌");
+    }
+
+    void handleMusic(String text) throws Exception {
+        JSONObject j = extractMusic(text);
+        String type = j.optString("type", "song");
+        String singer = j.optString("singer", "");
+        if (type.equals("favorite")) {
+            java.util.List<String[]> fav = music.loadFavorite();
+            if (fav.isEmpty()) { speak("没有找到你喜欢的歌单。"); return; }
+            music.playSongs(fav);
+            return;
+        }
+        if (type.equals("playlist")) {
+            JSONArray songs = j.optJSONArray("songs");
+            java.util.List<String[]> q = new java.util.ArrayList<String[]>();
+            if (songs != null) for (int i = 0; i < songs.length(); i++) {
+                q.add(new String[]{songs.optString(i, ""), singer});
+            }
+            if (q.isEmpty()) { speak("没想好放什么，换个歌手试试。"); return; }
+            music.playSongs(q);
+            return;
+        }
+        String song = j.optString("song", "");
+        if (song.length() == 0) { speak("你想听哪首歌？"); return; }
+        java.util.List<String[]> q = new java.util.ArrayList<String[]>();
+        q.add(new String[]{song, singer});
+        music.playSongs(q);
+    }
+
+    JSONObject extractMusic(String text) throws Exception {
+        String url = cfg("llm_url", "http://192.168.2.221:3065/v1/chat/completions");
+        String key = cfg("llm_key", "");
+        String model = cfg("llm_model", "deepseek-v4.1-flash");
+        String prompt = "你是点歌意图解析器。用户说：「" + text + "」。只输出一个JSON对象，不要任何其它文字或 markdown："
+                + "{\"type\":\"song或playlist或favorite\",\"singer\":\"歌手名\",\"song\":\"歌名\",\"songs\":[\"歌名1\",\"歌名2\"]}。"
+                + "规则：点具体一首歌type=song并填song和singer；点某歌手的歌单type=playlist，singer填歌手，songs填该歌手10首最知名代表作歌名(只要歌名)；"
+                + "点我喜欢的或收藏type=favorite。歌手未知则singer留空字符串。";
+        JSONObject body = new JSONObject();
+        body.put("model", model);
+        JSONArray msgs = new JSONArray();
+        msgs.put(new JSONObject().put("role", "user").put("content", prompt));
+        body.put("messages", msgs);
+        body.put("max_tokens", 400);
+        body.put("enable_thinking", false);
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setRequestMethod("POST");
+        c.setConnectTimeout(10000); c.setReadTimeout(60000);
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json");
+        if (key.length() > 0) c.setRequestProperty("Authorization", "Bearer " + key);
+        OutputStream os = c.getOutputStream();
+        os.write(body.toString().getBytes(StandardCharsets.UTF_8)); os.close();
+        InputStream is = c.getInputStream();
+        String resp = readAll(is); is.close();
+        String content = new JSONObject(resp).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content");
+        content = content.trim();
+        int a = content.indexOf('{'); int b = content.lastIndexOf('}');
+        if (a >= 0 && b > a) content = content.substring(a, b + 1);
+        Log.i(TAG, "music intent: " + content);
+        return new JSONObject(content);
     }
 
     String askLLM(String text) throws Exception {
@@ -206,5 +291,5 @@ public class AssistantService extends Service {
     }
 
     public IBinder onBind(Intent i) { return null; }
-    public void onDestroy() { if (mp != null) mp.release(); exec.shutdown(); super.onDestroy(); }
+    public void onDestroy() { if (mp != null) mp.release(); if (music != null) music.release(); exec.shutdown(); super.onDestroy(); }
 }
