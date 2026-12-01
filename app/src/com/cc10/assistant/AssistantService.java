@@ -5,10 +5,12 @@ import android.content.*;
 import android.media.*;
 import android.os.*;
 import android.util.Log;
+import android.view.KeyEvent;
 import org.json.*;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
+import java.util.*;
 import java.util.concurrent.*;
 
 public class AssistantService extends Service {
@@ -106,6 +108,13 @@ public class AssistantService extends Service {
      * 所以实体键对我们是无效的 —— 音量只能靠语音调，这里把值持久化到 config.json 的 alarm_volume。
      */
     static int alarmVol = 80;
+    /**
+     * 媒体流解锁截止时间。
+     * 电影走 nPlayer 时用的是 STREAM_MUSIC，这条流平时被压成 0 封精灵，
+     * 所以看片期间要临时放开，否则就是「有画面没声音」。
+     */
+    volatile long musicUnlockUntil = 0;
+    volatile long lastUnlockLog = 0;
     /** 音量范围 3~100：下限用 3，夜里想听个响用（10 在音箱上仍偏大） */
     static final int VOL_MIN = 3;
     static final int VOL_MAX = 100;
@@ -132,7 +141,30 @@ public class AssistantService extends Service {
      * setStreamMute 已废弃且调用会刷 W 级日志，因此只在首次启动时清一次，
      * 之后靠「音量不为 0」来保证 Muted 标记不会被重新置上。
      */
+    /** 视频期间用的音量：跟随用户设定，但至少 50，否则视频等于没声 */
+    int videoVol() { return Math.max(alarmVol, 50); }
+
     void silenceStreams() {
+        boolean unlockMusic = System.currentTimeMillis() < musicUnlockUntil;
+        long now = System.currentTimeMillis();
+        if (now - lastUnlockLog > 5000) {
+            lastUnlockLog = now;
+            Log.w(TAG, "mute tick unlock=" + unlockMusic + " until=" + musicUnlockUntil
+                    + " now=" + now + " vol=" + alarmVol);
+        }
+        if (unlockMusic) {
+            /*
+             * 视频播放期间整体恢复正常音量（用户允许此时放开官方音量）。
+             * nPlayer 这类第三方播放器只认 STREAM_MUSIC，而这条流平时被压成 0 封精灵，
+             * 不解锁就是「画面出来了、就是没声音」。
+             */
+            for (int s : KEEP_UNMUTED) {
+                try {
+                    if (am.getStreamVolume(s) != videoVol()) am.setStreamVolume(s, videoVol(), 0);
+                } catch (Exception ignored) {}
+            }
+            return;
+        }
         for (int s : KEEP_UNMUTED) {
             try {
                 if (am.getStreamVolume(s) != SILENT_VOL) am.setStreamVolume(s, SILENT_VOL, 0);
@@ -515,9 +547,11 @@ public class AssistantService extends Service {
                     return;
                 }
                 if (isVolumeControl(text)) { awaitingOfficial = false; doVolumeControl(text); return; }
+                if (isMovieControl(text)) { awaitingOfficial = false; doMovieControl(text); return; }
                 if (isControl(text)) { awaitingOfficial = false; doControl(text); return; }
                 if (isTvControl(text)) { awaitingOfficial = false; doTvControl(text); return; }
                 if (isTv(text)) { awaitingOfficial = false; handleTv(text); return; }
+                if (isMovie(text)) { awaitingOfficial = false; handleMovie(text); return; }
                 if (isMusic(text)) {
                     awaitingOfficial = false;
                     // music_mode=official：放歌整体交给天猫精灵自带技能（酷狗曲库 + 原生播放器），
@@ -578,8 +612,124 @@ public class AssistantService extends Service {
         return false;
     }
 
+    // ---------------- 电影点播 ----------------
+
+    /** 影视搜索服务地址，可在 config.json 的 movie_service 里改 */
+    String movieService() { return cfg("movie_service", "http://192.168.2.200:8897"); }
+
+    /**
+     * 是不是「看电影」这类请求。
+     * 注意顺序：电视（isTv）先判定，所以「看广东卫视」不会被当成电影。
+     */
+    boolean isMovie(String t) {
+        if (t == null) return false;
+        if (t.contains("天气") || t.contains("气温") || t.contains("歌")) return false;
+        if (t.contains("电影") || t.contains("影片") || t.contains("片子")) return true;
+        // 「我想看流浪地球」这类说法不含「电影」二字，但显然是在点片。
+        // 电视、电视频道已在 isTv 里先一步拦掉，这里不会误伤。
+        if (t.contains("想看") || t.contains("要看")) return true;
+        // 「看部剧」「放个片」
+        return (t.contains("看") || t.contains("播放") || t.contains("放"))
+                && (t.contains("部") || t.contains("片"));
+    }
+
+    /**
+     * 从话里取片名。
+     * 只剥离开头的动词短语，不逐个删字 —— 否则「看不见的客人」会被剥成「不见的客人」。
+     */
+    String extractMovieName(String t) {
+        String s = t == null ? "" : t.trim();
+        String[] pre = {
+            "我想看个电影", "我想看电影", "我想看部电影", "我想看", "我要看",
+            "帮我找一下", "帮我找", "帮我放", "帮我", "给我放", "给我",
+            "播放电影", "播放影片", "播放", "放个电影", "放一下", "看一下",
+            "看个电影", "看部电影", "看个", "看部", "看"
+        };
+        for (String p : pre) {
+            if (s.startsWith(p)) { s = s.substring(p.length()); break; }
+        }
+        s = s.replace("电影", "").replace("影片", "").replace("片子", "").replace("一部", "");
+        return s.trim();
+    }
+
+    /** 电影播放中的控制词（暂停/继续/停止） */
+    boolean isMovieControl(String t) {
+        if (t == null || !TvActivity.isMoviePlaying()) return false;
+        if (t.contains("吗") || t.contains("怎么") || t.contains("为什么")) return false;
+        if (t.length() > 14) return false;
+        return t.contains("暂停") || t.contains("继续") || t.contains("停止") || t.contains("播放")
+                || t.contains("关掉") || t.contains("关闭") || t.contains("退出") || t.contains("别看了");
+    }
+
+    void doMovieControl(String t) {
+        try {
+            if (t.contains("停止") || t.contains("关掉") || t.contains("关闭")
+                    || t.contains("退出") || t.contains("别看了")) {
+                // 先把媒体流重新压回去，nPlayer 我们关不掉，但能立刻掐掉声音
+                musicUnlockUntil = 0;
+                silenceStreams();
+                TvActivity.closeMovie();
+                sendMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE);
+                say("已停止。");
+                return;
+            }
+            String r = TvActivity.togglePause();
+            if (r != null) say(r);
+        } catch (Exception e) { Log.e(TAG, "movieControl", e); }
+    }
+
+    /** 给第三方播放器发媒体键（nPlayer 停不掉进程，但能试暂停） */
+    void sendMediaKey(int code) {
+        try {
+            AudioManager am2 = (AudioManager) getSystemService(AUDIO_SERVICE);
+            am2.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
+            am2.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
+        } catch (Exception e) { Log.w(TAG, "mediaKey", e); }
+    }
+
+    /** 处理看电影请求：搜片 -> 取直链 -> 全屏播放 */
+    void handleMovie(String text) throws Exception {
+        String kw = extractMovieName(text);
+        if (kw.length() == 0) { speak("你想看什么电影？"); return; }
+
+        // 搜索通常要几秒，先给个等待画面，否则用户会以为没反应
+        try { TvActivity.openLoading(this, "正在查找：" + kw); } catch (Exception ignored) {}
+
+        // 看片期间放开媒体流，否则 nPlayer 有画面没声音（它的音量被我们压成 0）
+        musicUnlockUntil = System.currentTimeMillis() + 4 * 60 * 60 * 1000L;
+        silenceStreams();
+
+        if (music.isActive()) music.stop();
+        if (live != null) { try { live.stop(); } catch (Exception ignored) {} }
+
+        MovieClient client = new MovieClient(movieService());
+        List<MovieClient.Item> items = client.search(kw);
+        // 精简后搜不到，用原话去掉长前缀再试一次（片名本身以「看」开头的情况）
+        if (items.isEmpty()) {
+            String raw = text.replace("电影", "").replace("影片", "")
+                    .replace("我想看", "").replace("播放", "").trim();
+            if (raw.length() > 0 && !raw.equals(kw)) items = client.search(raw);
+        }
+        if (items.isEmpty()) {
+            Log.i(TAG, "movie not found: " + kw);
+            say("没找到" + kw + "，换个说法试试。");
+            TvActivity.closeMovie();
+            return;
+        }
+
+        MovieClient.Item it = items.get(0);
+        Log.i(TAG, "movie: " + it.name + " | " + it.source + " | " + it.url);
+        if (MovieClient.looksLikeSeries(it)) {
+            say("找到" + it.name + "，从" + it.epName + "开始。");
+        } else {
+            say("正在播放" + it.name + "。");
+        }
+        TvActivity.openUrl(this, it.name, it.url);
+    }
+
     /** 直播播放中的控制词 */
     boolean isTvControl(String t) {
+        if (TvActivity.isMoviePlaying()) return false;   // 电影有自己的一套控制
         if (TvActivity.instance == null && (live == null || !live.isActive())) return false;
         if (t.contains("吗") || t.contains("为什么") || t.contains("怎么")) return false;
         if (t.length() > 14) return false;
@@ -778,6 +928,8 @@ public class AssistantService extends Service {
     }
 
     void doGoodbye() {
+        musicUnlockUntil = 0;
+        silenceStreams();
         try { music.stop(); } catch (Exception ignored) {}
         try { if (live != null) live.stop(); } catch (Exception ignored) {}
         try {

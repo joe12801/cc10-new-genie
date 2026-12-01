@@ -58,6 +58,10 @@ App 内 `startMuteLoop()` 每 **120ms** 重置 genie 组为 0（genie 每次播�
 调完播报「音量 N」，并写回 `config.json` 的 `alarm_volume`（同时写一份 `files/alarm_vol.txt`，
 防止 config.json 被 root 改属主后应用写不进去）。配置里的 `alarm_volume` 也当作开机默认值。
 
+**唯一例外：看视频期间**。nPlayer 这类第三方播放器只认 `STREAM_MUSIC`，而这条流平时是 0，
+所以 `handleMovie()` 会设 `musicUnlockUntil`（4 小时），静音循环在这段时间内把整组流恢复到
+`max(alarm_volume, 50)`，官方音量也一起放开。说「停止」或「再见」会立刻清零并重新压回去。
+
 ## 目录
 
 ```
@@ -191,6 +195,28 @@ genie 自己的「我在」被静音后，唤醒会没有声音反馈。App 监�
 - 聊天时自动暂停音乐，回答完毕恢复。
 - 单曲无需鉴权；歌单/收藏需要在 `config.json` 填 `music_token`（MeowMusicServer 的设备 token，见其 `devices.json` 或网页端绑定设备后 `/api/esp32/sync`）。
 - 意图解析用大模型输出 JSON（`type=song/playlist/favorite`），点歌单时由大模型直接生成歌名列表，绕开服务器搜索接口。
+
+## 电影点播（对接 movie_service.py）
+
+音乐有 MeowMusicServer 负责「歌名 → 地址」，电影没有对应服务，所以 PC 上另跑一个聚合服务：
+
+```
+server/movie_service.py   端口 8897
+  GET /search?wd=英雄      聚合搜索，返回 JSON（多条结果 + m3u8 直链）
+  GET /play?wd=英雄&i=0    302 到第 i 条直链
+  GET /health              出口地区 + 源可用性
+```
+
+| 说法 | 行为 |
+|---|---|
+| 「我想看电影流浪地球」 | 搜片 → 取第一条直链 → 全屏播放 |
+| 「我想看让子弹飞」 | 同上（不含「电影」二字也认） |
+| 「暂停 / 继续 / 停止」 | 控制当前电影 |
+
+- 源清单来自 `movie_sources.json` 的 `remote_list`（远程 JSON，自动缓存到 `movie_sources_cache.json`），`allow` 是白名单。
+- **出口地区很关键**：多数影视源封境外 IP（403 `The region has been denied`）。服务启动时探测出口，境外才启用白名单，国内放开全部源。
+- 播放优先用内置 `TvActivity`（能语音暂停）；若硬解失败（MT8167 吃不下 H.264 High@5.1 这类参数），自动转交 nPlayer 软解。
+- **视频期间要放开 `STREAM_MUSIC`**：这条流平时被压成 0 封精灵，nPlayer 只认它，不放开就是「有画面没声音」。见下方音频绑定说明。
 
 ## 依赖与边界
 

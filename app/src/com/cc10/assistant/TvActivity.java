@@ -29,6 +29,8 @@ import android.widget.TextView;
 public class TvActivity extends Activity implements SurfaceHolder.Callback {
     static final String TAG = "CC10Tv";
     static final String EXTRA_CHANNEL = "channel";
+    static final String EXTRA_URL = "url";
+    static final String EXTRA_TITLE = "title";
 
     public static volatile TvActivity instance;
 
@@ -42,6 +44,9 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
     String channel = "";
     String pendingUrl = "";
     boolean prepared = false;
+    /** 电影模式：不走频道表，直接用给定地址播放，且允许暂停/继续 */
+    boolean movieMode = false;
+    String movieTitle = "";
 
     @Override
     protected void onCreate(Bundle b) {
@@ -87,16 +92,47 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
 
         channel = getIntent().getStringExtra(EXTRA_CHANNEL);
         if (channel == null) channel = "";
+        String directUrl = getIntent().getStringExtra(EXTRA_URL);
+        String title = getIntent().getStringExtra(EXTRA_TITLE);
+        if (title == null) title = "";
         // 音频继续走闹钟流：与助手播报一致，且不受精灵静音策略影响
         setVolumeControlStream(AudioManager.STREAM_ALARM);
-        showOsd(channel.length() > 0 ? channel : "电视直播");
 
-        // 打开界面即开始播放（可直接由语音触发）
-        if (channel.length() > 0) {
-            final String ch = channel;
-            new Thread(new Runnable() { public void run() { startChannel(ch); } }).start();
+        if (directUrl != null && directUrl.length() > 0) {
+            // 电影模式：地址已由服务端解析好，直接起播
+            movieMode = true;
+            movieTitle = title.length() > 0 ? title : "电影";
+            showOsd(movieTitle);
+            final String u = directUrl;
+            new Thread(new Runnable() { public void run() {
+                // 电影要缓冲，看门狗给足时间，否则刚起播就被判「没声音」
+                if (playUrl(u, MOVIE_SOUND_TIMEOUT_MS)) {
+                    postTip(null);
+                    Log.i(TAG, "movie playing " + movieTitle);
+                } else {
+                    postTip("内置播放器解不了，交给 nPlayer");
+                    fallbackToNPlayer(u);
+                }
+            }}).start();
+        } else {
+            if (title.length() > 0) {
+                // 只有标题没有地址：搜索电影时的等待画面，先给个视觉反馈
+                showOsd(title);
+                tip.setText(title);
+                tip.setVisibility(View.VISIBLE);
+            } else {
+                showOsd(channel.length() > 0 ? channel : "电视直播");
+            }
+            // 打开界面即开始播放（可直接由语音触发）
+            if (channel.length() > 0) {
+                final String ch = channel;
+                new Thread(new Runnable() { public void run() { startChannel(ch); } }).start();
+            }
         }
     }
+
+    /** 电影起播比直播慢（要拉分片、缓冲），无声判定放宽到 12 秒 */
+    static final long MOVIE_SOUND_TIMEOUT_MS = 12000L;
 
     /** 供 AssistantService 调用的静态入口 */
     public static void open(Context c, String channel) {
@@ -104,6 +140,63 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         i.putExtra(EXTRA_CHANNEL, channel);
         c.startActivity(i);
+    }
+
+    /** 电影模式入口：直接播放给定地址 */
+    public static void openUrl(Context c, String title, String url) {
+        Intent i = new Intent(c, TvActivity.class);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        i.putExtra(EXTRA_TITLE, title);
+        i.putExtra(EXTRA_URL, url);
+        c.startActivity(i);
+    }
+
+    /** 搜索中的等待画面：只显示文字，不播放 */
+    public static void openLoading(Context c, String text) {
+        Intent i = new Intent(c, TvActivity.class);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        i.putExtra(EXTRA_TITLE, text);
+        i.putExtra(EXTRA_URL, "");
+        c.startActivity(i);
+    }
+
+    /** 当前是否在放电影（用于语音暂停/继续走对分支） */
+    public static boolean isMoviePlaying() {
+        TvActivity a = instance;
+        return a != null && a.movieMode;
+    }
+
+    /**
+     * 暂停/继续电影。返回 null 表示没在处理（调用方走音乐的逻辑），
+     * 否则返回提示语。
+     */
+    public static String togglePause() {
+        final TvActivity a = instance;
+        if (a == null || !a.movieMode || a.mp == null) return null;
+        try {
+            if (a.mp.isPlaying()) {
+                a.mp.pause();
+                a.postOsd("已暂停");
+                return "已暂停。";
+            } else {
+                a.mp.start();
+                a.postOsd(a.movieTitle);
+                return "继续播放。";
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "togglePause", e);
+            return null;
+        }
+    }
+
+    /** 停止电影并关闭界面 */
+    public static boolean closeMovie() {
+        final TvActivity a = instance;
+        if (a == null || !a.movieMode) return false;
+        a.runOnUiThread(new Runnable() { public void run() {
+            try { a.finish(); } catch (Exception ignored) {}
+        }});
+        return true;
     }
 
     /** 若界面已打开，直接切台；返回是否处理成功 */
@@ -136,6 +229,10 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     synchronized boolean playUrl(String url) {
+        return playUrl(url, LiveTv.SOUND_TIMEOUT_MS);
+    }
+
+    synchronized boolean playUrl(String url, long soundTimeout) {
         releasePlayer();
         try {
             // 跟随反盗链跳转，否则很多源会 302 失败
@@ -177,9 +274,16 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
                 try { lock.wait(9000); } catch (InterruptedException ignored) {}
             }
             if (!ok[0]) { releasePlayer(); return false; }
-            // 5 秒无声看门狗：源没缓存成功就弃用，换下一个地址
-            if (!LiveTv.awaitSound(p, LiveTv.SOUND_TIMEOUT_MS)) {
-                Log.e(TAG, "no sound in " + LiveTv.SOUND_TIMEOUT_MS + "ms, drop this url");
+            // 无声看门狗：源没缓存成功就弃用，换下一个地址
+            if (!LiveTv.awaitSound(p, soundTimeout)) {
+                Log.e(TAG, "no sound in " + soundTimeout + "ms, drop this url");
+                releasePlayer();
+                return false;
+            }
+            // 电影额外看画面：硬解能力不足时音频照常出声、视频轨静默失败，
+            // 光看声音会误判成功，表现为「只有声音没有画面」。
+            if (movieMode && !awaitVideo(p, 5000)) {
+                Log.e(TAG, "no video track decoded, treat as failure");
                 releasePlayer();
                 return false;
             }
@@ -189,6 +293,46 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
             releasePlayer();
             return false;
         }
+    }
+
+    /** 等视频轨解出画面（宽高非 0 才算真的出图） */
+    boolean awaitVideo(MediaPlayer p, long ms) {
+        long end = System.currentTimeMillis() + ms;
+        while (System.currentTimeMillis() < end) {
+            try {
+                if (p.getVideoWidth() > 0 && p.getVideoHeight() > 0) {
+                    Log.i(TAG, "video ok " + p.getVideoWidth() + "x" + p.getVideoHeight());
+                    return true;
+                }
+            } catch (Exception ignored) {}
+            try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+        }
+        return false;
+    }
+
+    /**
+     * 电影播不了就交给 nPlayer。
+     *
+     * MT8167 的硬件解码器只认到较低 profile/level，而网络片源普遍是
+     * H.264 High Profile / Level 5.1（1280x504 就会报 mp error 1/-1），
+     * 系统 MediaPlayer 硬解必然失败；nPlayer 走软解能播。
+     * 内置播放器能语音暂停，所以先试它，失败再兜底。
+     */
+    void fallbackToNPlayer(final String url) {
+        Log.i(TAG, "fallback to nplayer: " + url);
+        runOnUiThread(new Runnable() { public void run() {
+            try {
+                Intent i = new Intent(Intent.ACTION_VIEW);
+                i.setDataAndType(android.net.Uri.parse(url), "application/x-mpegURL");
+                i.setClassName("com.newin.nplayer.pro", "com.newin.nplayer.activities.BridgeActivity");
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                finish();
+            } catch (Exception e) {
+                Log.e(TAG, "nplayer", e);
+                postTip("这部电影暂时播放不了");
+            }
+        }});
     }
 
     void releasePlayer() {
@@ -237,10 +381,32 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
 
     @Override public void onNewIntent(Intent i) {
         super.onNewIntent(i);
+        String url = i.getStringExtra(EXTRA_URL);
+        if (url != null && url.length() > 0) {
+            String t = i.getStringExtra(EXTRA_TITLE);
+            movieMode = true;
+            movieTitle = (t != null && t.length() > 0) ? t : "电影";
+            channel = "";
+            showOsd(movieTitle);
+            final String u = url;
+            new Thread(new Runnable() { public void run() {
+                if (playUrl(u, MOVIE_SOUND_TIMEOUT_MS)) postTip(null);
+                else fallbackToNPlayer(u);
+            }}).start();
+            return;
+        }
         String ch = i.getStringExtra(EXTRA_CHANNEL);
         if (ch != null && ch.length() > 0) {
+            movieMode = false;
             channel = ch;
             new Thread(new Runnable() { public void run() { startChannel(ch); } }).start();
+            return;
+        }
+        // 只有标题没有地址：搜索中的等待画面
+        String lt = i.getStringExtra(EXTRA_TITLE);
+        if (lt != null && lt.length() > 0) {
+            showOsd(lt);
+            postTip(lt);
         }
     }
 
