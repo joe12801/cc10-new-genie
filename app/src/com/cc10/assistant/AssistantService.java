@@ -115,10 +115,8 @@ public class AssistantService extends Service {
         reloadConfigIfChanged();
         if (i != null && i.hasExtra("text")) {
             final String t = i.getStringExtra("text");
-            if (t != null && t.trim().length() > 0) exec.submit(new Runnable() { public void run() {
-                try { String reply = askLLM(t.trim()); Log.i(TAG, "reply: " + reply); speak(reply); }
-                catch (Exception e) { Log.e(TAG, "text", e); }
-            }});
+            // 与 logcat 语音路径保持一致：统一走 handle()，否则点歌/控制/重置会失效
+            if (t != null && t.trim().length() > 0) handle(t.trim());
         }
         return START_STICKY;
     }
