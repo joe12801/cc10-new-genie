@@ -23,3 +23,10 @@ sherpa-lib/
 *.zip
 # 本地工具链（131MB node，不入库）
 .tools/
+
+# 网盘 cookie / 转存记录（都是本机状态，绝不入库）
+quark_cookie.txt
+baidu_cookie.txt
+quark_saved.json
+ck.txt
+__pycache__/

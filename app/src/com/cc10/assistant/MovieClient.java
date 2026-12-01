@@ -43,15 +43,29 @@ public class MovieClient {
     }
 
     public List<Item> search(String wd) {
+        return query("/search?wd=", wd, 30000);
+    }
+
+    /**
+     * 采集站没有的片，最后走夸克。
+     *
+     * 服务端要搜分享、转存到自己网盘、再取转码流，慢（实测 3~15 秒），
+     * 而且非会员只有 480p —— 所以只在采集站确实搜不到时才调。
+     */
+    public List<Item> searchQuark(String wd) {
+        return query("/quark/search?wd=", wd, 60000);
+    }
+
+    List<Item> query(String path, String wd, int readTimeoutMs) {
         List<Item> out = new ArrayList<Item>();
         if (base.length() == 0 || wd == null || wd.trim().length() == 0) return out;
         HttpURLConnection c = null;
         try {
             String q = URLEncoder.encode(wd.trim(), "UTF-8");
-            URL u = new URL(base + "/search?wd=" + q);
+            URL u = new URL(base + path + q);
             c = (HttpURLConnection) u.openConnection();
             c.setConnectTimeout(8000);
-            c.setReadTimeout(30000);
+            c.setReadTimeout(readTimeoutMs);
             c.setRequestProperty("User-Agent", "CC10/1.0");
             InputStream is = c.getInputStream();
             String body = readAll(is);
@@ -77,7 +91,7 @@ public class MovieClient {
                 out.add(it);
             }
         } catch (Exception e) {
-            Log.e(TAG, "search " + wd, e);
+            Log.e(TAG, "query " + path + wd, e);
         } finally {
             if (c != null) try { c.disconnect(); } catch (Exception ignored) {}
         }

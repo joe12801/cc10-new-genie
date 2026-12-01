@@ -272,6 +272,47 @@ server/pick_sources.py    源体检：78 个源跑固定关键词打分，结果
   解锁窗口是「搜索/起播这 2 分钟 + 内置播放器处于电影模式期间」，关掉播放器立刻恢复静音；
   交给 nPlayer 时才续 3 小时。以前是无条件放开 4 小时，片看完了精灵的声音全漏出来。
 
+### 网盘片源（夸克）：采集站没有的片从这儿补
+
+采集站聚合了 78 个源，主流片基本都有；实在没有的走夸克网盘（`server/quark_source.py`）。
+链路：搜分享（lovebits 三个接口）→ **转存到自己网盘** → 取官方转码 m3u8。
+
+为什么必须转存：分享态的 `video_preview` 是**试看**，几分钟就断；转存后 `/file/play`
+给的才是整片（实测《沙丘2》165.8 分钟、998 段）。代价是转存要占网盘空间，所以
+按分享 ID 缓存 fid（同一部不重复转存），只保留最近 10 部，超了删最旧的。
+
+为什么服务端要代理：夸克的 m3u8 **和分片都认 cookie**，不带就 `412`，播放器自己拉不了。
+
+```
+GET /quark/search?wd=沙丘2   -> 搜+转存+取流，返回一条 items（url 是代理地址）
+GET /qc.m3u8?fid=<fid>       -> 带 cookie 取列表，每行改写成 /qc.seg?u=<base64>
+GET /qc.seg?u=<base64>       -> 带 cookie 取分片原样回吐（支持 Range，能拖进度）
+```
+
+cookie 放 `server/quark_cookie.txt`（已 gitignore），也可以给环境变量 `QUARK_COOKIE`。
+
+**清晰度受账号等级限制**：非会员 `/file/play` 只返回 480p 一档（480x270 / 0.5Mbps），
+时长是完整的；会员账号会自动选到最高一档（代码取 `video_list` 里 height 最大的），
+所以换 cookie 就行，不用改代码。
+
+客户端只在采集站**确实搜不到**时才走这条（慢 3~15 秒）；想反过来（网盘优先）
+把 `config.json` 里的 `movie_quark_first` 设成 `"1"`。
+
+### 电视剧走百度网盘？实测不行（先记账）
+
+百度网盘接口本身是通的（`bdpan` token + `bd_direct.py`，能拿 dlink），但**限速是按账号等级**的：
+
+| 测法 | 速度 |
+|---|---|
+| dlink + `User-Agent: pan.baidu.com` | 0.04~0.08 MB/s |
+| dlink + VLC UA | 0.08 MB/s |
+| dlink + okhttp UA | 0.04 MB/s |
+| `xpan/file?method=streaming`（转码 HLS） | 400（非会员不给） |
+
+一集电视剧 300MB，按 80KB/s 要一个多小时，没法边下边播；而且这个账号 `vip_type=0`。
+所以电视剧继续走采集站（1080p、秒开），采集站没有的走夸克（480p、整片可拖）。
+换成 SVIP 的 cookie 时，dlink 才有讨论价值。
+
 ## 怎么用语音触发（以及为什么曾经「说了没反应」）
 
 两步，缺一不可：

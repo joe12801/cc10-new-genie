@@ -968,7 +968,11 @@ public class AssistantService extends Service {
         if (live != null) { try { live.stop(); } catch (Exception ignored) {} }
 
         MovieClient client = new MovieClient(movieService());
-        List<MovieClient.Item> items = client.search(kw);
+        // 采集站优先（1080p、秒开）；配 movie_quark_first=1 时反过来，先找网盘 —— 
+        // 网盘的好处是采集站没有的片也能放，代价是非会员只有 480p。
+        boolean quarkFirst = "1".equals(cfg("movie_quark_first", "0"));
+        List<MovieClient.Item> items = quarkFirst ? client.searchQuark(kw) : client.search(kw);
+        if (quarkFirst && items.isEmpty()) items = client.search(kw);
         // 按模型给的片名没搜到，用规则切出来的再试一次（两边都可能有偏差）
         if (items.isEmpty()) {
             String alt = extractMovieName(text);
@@ -976,6 +980,14 @@ public class AssistantService extends Service {
                 Log.i(TAG, "movie retry with rule title: " + alt);
                 items = client.search(alt);
             }
+        }
+        // 采集站没有的片，最后走夸克网盘。慢一些（要转存），但覆盖的是采集站缺的那部分，
+        // 代价是非会员只能 480p —— 所以放在最后，不跟正常片源抢时间。
+        if (items.isEmpty()) {
+            Log.i(TAG, "movie not in vod, try quark: " + kw);
+            try { TvActivity.openLoading(this, "采集站没有，正在找网盘：" + kw); } catch (Exception ignored) {}
+            items = client.searchQuark(kw);
+            if (!items.isEmpty()) Log.i(TAG, "movie quark hit: " + items.get(0).name);
         }
         if (items.isEmpty()) {
             Log.i(TAG, "movie not found: " + kw);
@@ -1036,8 +1048,9 @@ public class AssistantService extends Service {
             say("正在播放" + it.label() + "。");
         }
         // 改写过的播放列表（省略域名的绝对路径）内置播放器吃不下，会卡到超时，
-        // 直接交 nPlayer 秒开。
-        if (it.url.contains("/hls?u=")) {
+        // 直接交 nPlayer 秒开；夸克的代理列表同理，分片要带 cookie，只有 nPlayer 配合
+        // 服务端代理最稳（实测 166 分钟整片直接拖得动）。
+        if (it.url.contains("/hls?u=") || it.url.contains("/qc.m3u8")) {
             TvActivity.openExternal(this, it.url);
         } else {
             TvActivity.openUrl(this, it.name, it.url);

@@ -32,6 +32,7 @@ sources 为空时返回 demo 测试片（开源动画电影 Big Buck Bunny 的�
 python movie_service.py
 pythonw movie_service.py
 """
+import base64
 import difflib
 import json
 import os
@@ -44,6 +45,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import drama_service
+import quark_source
 
 PORT = 8897
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -413,6 +415,49 @@ def _fetch_text(url, limit):
     return raw.decode("utf-8", "ignore")
 
 
+# ---------------------------------------------------------------- 夸克代理
+#
+# 夸克的 m3u8 和分片都认 cookie（不带就是 412），播放器自己拉不了。
+# 所以这里做一层透明代理：
+#   /qc.m3u8?fid=X  -> 带 cookie 取播放列表，把每行换成 /qc.seg?u=<base64>
+#   /qc.seg?u=<...> -> 带 cookie 取回来原样吐给播放器（支持 Range，便于拖动）
+# cookie 只在服务端，电视上什么都不用配。
+
+def _b64(s):
+    return base64.urlsafe_b64encode(s.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _unb64(s):
+    pad = "=" * (-len(s) % 4)
+    return base64.urlsafe_b64decode(s + pad).decode("utf-8", "ignore")
+
+
+def _q_seg(host, url):
+    return host + "/qc.seg?u=" + _b64(url)
+
+
+def quark_playlist(host, fid):
+    """取夸克播放列表并改写成走本机代理的版本。"""
+    v, txt = quark_source.playlist(fid)
+    if "#EXTM3U" not in txt:
+        return None
+    base = v["url"][:v["url"].rfind("/") + 1]
+    out = []
+    for line in txt.splitlines():
+        t = line.strip()
+        if not t:
+            out.append("")
+            continue
+        if t.startswith("#"):
+            if 'URI="' in t:
+                t = re.sub(r'URI="([^"]+)"',
+                           lambda m: 'URI="%s"' % _q_seg(host, _absolutize(m.group(1), base)), t)
+            out.append(t)
+            continue
+        out.append(_q_seg(host, _absolutize(t, base)))
+    return "\n".join(out) + "\n"
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -445,6 +490,8 @@ class H(BaseHTTPRequestHandler):
                     "remote_list": conf.get("remote_list", ""),
                     "demo": conf.get("demo"),
                     "drama": drama_service.health(conf),
+                    "quark": {"login": quark_source.logged_in(),
+                              "saved": len(quark_source._state())},
                     "stat": _stat,
                 })
                 return
@@ -493,6 +540,69 @@ class H(BaseHTTPRequestHandler):
                     return
                 items = search(wd)
                 self._json({"ok": True, "wd": wd, "count": len(items), "items": items})
+                return
+
+            # ---------- 夸克片源 ----------
+            # 采集站搜不到时才走这里：搜分享 -> 转存 -> 转码流，慢（约 3~10 秒）
+            # 但覆盖的是采集站没有的片。返回的 url 是本机代理的播放列表。
+            if u.path == "/quark/search":
+                if not wd:
+                    self._json({"ok": False, "msg": "缺少 wd"}, 400)
+                    return
+                host = "http://" + (self.headers.get("Host") or ("127.0.0.1:%d" % PORT))
+                try:
+                    items = quark_source.search(wd, host=host, limit=1, max_probe=3)
+                except Exception as e:
+                    self._json({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}, 502)
+                    return
+                self._json({"ok": True, "wd": wd, "count": len(items), "items": items})
+                return
+
+            if u.path == "/qc.m3u8":
+                fid = (q.get("fid") or [""])[0].strip()
+                if not fid:
+                    self._json({"ok": False, "msg": "缺少 fid"}, 400)
+                    return
+                host = "http://" + (self.headers.get("Host") or ("127.0.0.1:%d" % PORT))
+                try:
+                    body = quark_playlist(host, fid)
+                except Exception as e:
+                    self._json({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}, 502)
+                    return
+                if body is None:
+                    self._json({"ok": False, "msg": "拉不到播放列表"}, 502)
+                    return
+                raw = body.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if u.path == "/qc.seg":
+                target = _unb64((q.get("u") or [""])[0])
+                if not target.startswith("http"):
+                    self._json({"ok": False, "msg": "缺少 u"}, 400)
+                    return
+                rng = self.headers.get("Range") or ""
+                try:
+                    st, hdrs, body = quark_source.fetch(target, rng=rng, timeout=25,
+                                                        cap=32 * 1024 * 1024)
+                except Exception as e:
+                    self.send_response(502)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(st if st in (200, 206) else 200)
+                self.send_header("Content-Type", hdrs.get("Content-Type") or "video/mp2t")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Accept-Ranges", "bytes")
+                if hdrs.get("Content-Range"):
+                    self.send_header("Content-Range", hdrs["Content-Range"])
+                self.end_headers()
+                self.wfile.write(body)
                 return
 
             if u.path == "/play":
