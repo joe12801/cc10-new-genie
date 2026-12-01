@@ -106,8 +106,8 @@ public class AssistantService extends Service {
      * 所以实体键对我们是无效的 —— 音量只能靠语音调，这里把值持久化到 config.json 的 alarm_volume。
      */
     static int alarmVol = 80;
-    /** 音量范围 10~100：下限不再用 3，太小的值约等于没声，容易被误认为「坏了」 */
-    static final int VOL_MIN = 10;
+    /** 音量范围 3~100：下限用 3，夜里想听个响用（10 在音箱上仍偏大） */
+    static final int VOL_MIN = 3;
     static final int VOL_MAX = 100;
 
     /** 这几条流必须保持非静音状态，否则精灵会判定设备静音 */
