@@ -47,6 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import baidu_source
 import drama_service
+import hls_proxy
 import quark_app
 import quark_source
 
@@ -363,17 +364,23 @@ def _absolutize(path, ref):
     return ref[:ref.rfind("/") + 1] + path
 
 
-def rewrite_playlist(url):
+def rewrite_playlist(url, host=""):
     """
-    抓 m3u8 并把里面的路径补成绝对地址。
+    抓 m3u8，把分片改写成走本机代理的地址。
 
     采集站有两套写法，实测同一批 CMS 模板出来的站都用第二种：
       ① 相对路径              3000k/hls/mixed.m3u8
       ② 省略域名的绝对路径     /2024.../hls/index.m3u8
     第二种播放器会拼成 .../hls/2024.../index.m3u8 然后 404 —— MT8167 上表现为
     「画面不出来」或 nPlayer 的「此文件不可播放：110」。
-    魔都、U酷这两个搜索质量最高的源恰好都是第二种，所以点播前先过这里一趟：
-    播放器请求 /hls?u=<原始地址>，拿到的就是补全后的播放列表（分片仍走源站）。
+
+    分片为什么要代理（而不是像以前那样让播放器直连源站）：
+    源站每片都新开 TLS 连接，实测 1.0~1.7 秒；复用长连接只要 0.2~0.4 秒。
+    而一片只播 2~3 秒，握手吃掉一半时间，1.2Mbps 的片子在 2.6Mbps 的带宽上
+    照样一卡一卡。加上落盘缓存和顺序预取（见 hls_proxy），才真的顺。
+    顺带把自签证书的源救回来 —— Android 严格校验会直接拒绝这类分片域名。
+
+    @param host  本机服务地址，给了才改写成代理；空则只补全路径
     """
     body = _fetch_text(url, 2 * 1024 * 1024)
     if body is None or "#EXTM3U" not in body:
@@ -395,6 +402,7 @@ def rewrite_playlist(url):
         url = sub_url
 
     out = []
+    segs = []
     for line in body.splitlines():
         t = line.strip()
         if not t:
@@ -407,14 +415,27 @@ def rewrite_playlist(url):
                 t = re.sub(r'URI="([^"]+)"', _rep, t)
             out.append(t)
             continue
-        out.append(_absolutize(t, url))
-    return "\n".join(out) + "\n"
+        segs.append(_absolutize(t, url))
+        out.append("\x00S%d\x00" % (len(segs) - 1))
+
+    if not segs:
+        return None
+    pid = hls_proxy.register(segs) if host else ""
+    final = []
+    for line in out:
+        if line.startswith("\x00S"):
+            i = int(line[2:-1])
+            final.append("%s/hs/%s/%d.ts" % (host, pid, i) if pid else segs[i])
+        else:
+            final.append(line)
+    return "\n".join(final) + "\n"
 
 
 def _fetch_text(url, limit):
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=8) as r:
-        raw = r.read(limit)
+    """拉播放列表原文。走 hls_proxy 的长连接，顺便容忍自签证书。"""
+    st, _, raw = hls_proxy._get(url, timeout=12, cap=limit)
+    if st != 200:
+        return None
     return raw.decode("utf-8", "ignore")
 
 
@@ -842,6 +863,7 @@ class H(BaseHTTPRequestHandler):
                     "quark": {"login": quark_source.logged_in(),
                               "saved": len(quark_source._state())},
                     "baidu": baidu_source.health(),
+                    "hls": hls_proxy.stats(),
                     "stat": _stat,
                 })
                 return
@@ -1143,7 +1165,8 @@ class H(BaseHTTPRequestHandler):
                 if not src.startswith("http"):
                     self._json({"ok": False, "msg": "缺少 u"}, 400)
                     return
-                body = rewrite_playlist(src)
+                host = "http://" + (self.headers.get("Host") or ("127.0.0.1:%d" % PORT))
+                body = rewrite_playlist(src, host)
                 if body is None:
                     self._json({"ok": False, "msg": "拉不到播放列表"}, 502)
                     return
@@ -1154,6 +1177,35 @@ class H(BaseHTTPRequestHandler):
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 self.wfile.write(raw)
+                return
+
+            if u.path.startswith("/hs/"):
+                # /hs/<pid>/<序号>.ts —— 末尾留个 .ts，播放器认扩展名更省心
+                parts = u.path[4:].split("/")
+                pid = parts[0] if parts else ""
+                try:
+                    idx = int(parts[1].split(".")[0]) if len(parts) > 1 else 0
+                except ValueError:
+                    idx = 0
+                rng = self.headers.get("Range") or ""
+                try:
+                    st, hdrs, body = hls_proxy.seg(pid, idx, rng=rng)
+                except ValueError as e:
+                    self._json({"ok": False, "msg": str(e)}, 404)
+                    return
+                except Exception:
+                    self.send_response(502)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(st if st in (200, 206) else 200)
+                self.send_header("Content-Type", hdrs.get("Content-Type") or "video/mp2t")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Accept-Ranges", "bytes")
+                if hdrs.get("Content-Range"):
+                    self.send_header("Content-Range", hdrs["Content-Range"])
+                self.end_headers()
+                self.wfile.write(body)
                 return
 
             self._json({"ok": False, "msg": "unknown path"}, 404)
