@@ -527,6 +527,10 @@ public class AssistantService extends Service {
             String lastSession = "";
             // 新一代 genie 的会话编号（跟上面 finish=1, asr= 那套不共用，单独记）
             String lastDispatch = "";
+            // 上一句长文本 + 时刻。同一句话有时会被官方技能接管后再派发一次，
+            // sessionId 换了、文本一模一样，只看 sessionId 拦不住。
+            String lastText = "";
+            long lastTextAt = 0;
             while (true) {
                 try {
                     // ActivityManager 只用来盯「官方把优酷/咪咕拉到前台」这件事
@@ -624,8 +628,14 @@ public class AssistantService extends Service {
                                 int sidStart = end + ", sessionId=".length();
                                 int sidEnd = line.indexOf("}", sidStart);
                                 String sid = sidEnd > sidStart ? line.substring(sidStart, sidEnd).trim() : "";
-                                if (text.length() > 0 && !sid.equals(lastSession)) {
+                                boolean dup = text.equals(lastText)
+                                        && text.length() >= 6
+                                        && System.currentTimeMillis() - lastTextAt < 2500;
+                                if (dup) Log.i(TAG, "asr dup ignored: " + text);
+                                if (text.length() > 0 && !dup && !sid.equals(lastSession)) {
                                     lastSession = sid;
+                                    lastText = text;
+                                    lastTextAt = System.currentTimeMillis();
                                     wakeAcked = false;
                                     // 新一轮查询开始，丢弃上一轮残留的官方答复
                                     officialReply = null;
@@ -1077,13 +1087,44 @@ public class AssistantService extends Service {
         handleDrama(text, "");
     }
 
+    /** 有一条短剧点播流程正在跑 */
+    static volatile boolean dramaRunning = false;
+
     /** knownName 由意图分类顺手给出（含谐音纠错），给了就不再重复问模型 */
     void handleDrama(String text, String knownName) throws Exception {
+        // 同一句话被派发两次时，整条流程（拉起红果、点扫码、搜索、开播）会完整跑
+        // 两遍，用户看到的就是红果被反复打开。这里加个单飞锁，第二条直接丢掉。
+        if (dramaRunning) {
+            Log.i(TAG, "drama flow already running, ignore: " + text);
+            return;
+        }
+        dramaRunning = true;
+        try {
+            handleDrama0(text, knownName);
+        } finally {
+            dramaRunning = false;
+        }
+    }
+
+    /** 上一次成功开播的剧名与时刻，用来挡「同一部剧被连点两次」 */
+    static String lastDramaKw = "";
+    static long lastDramaAt = 0;
+
+    void handleDrama0(String text, String knownName) throws Exception {
         serviceBase = movieService();
         String kw = knownName == null ? "" : knownName.trim();
         if (kw.length() == 0) kw = llmExtractTitle(text);
         if (kw.length() == 0) kw = extractDramaName(text);
         if (kw.length() == 0) { speak("你想看哪部短剧？"); return; }
+
+        // 同一部剧二十秒内再点一次直接忽略。genie 有时会把同一句话派发两遍，
+        // 单飞锁挡不住（第一条一秒多就跑完了），第二遍会让红果重新开播、再被拉
+        // 一次前台——用户看到的就是「重复打开」。换剧不受影响，剧名不同。
+        if (kw.equals(lastDramaKw) && System.currentTimeMillis() - lastDramaAt < 20000) {
+            Log.i(TAG, "same drama just played, ignore: " + kw);
+            return;
+        }
+
         movieFlowAt = System.currentTimeMillis();
 
         try { TvActivity.openLoading(this, "正在找短剧：" + kw); } catch (Exception ignored) {}
@@ -1101,6 +1142,8 @@ public class AssistantService extends Service {
         }).start();
         if (playDramaViaApi(kw)) {
             Log.i(TAG, "drama via hongguo api: " + kw);
+            lastDramaKw = kw;
+            lastDramaAt = System.currentTimeMillis();
             return;
         }
         Log.w(TAG, "hongguo app miss, fallback to relay: " + kw);
@@ -1147,6 +1190,8 @@ public class AssistantService extends Service {
         Log.i(TAG, "drama: " + title + " | " + pick.source + " | 全" + urls.length
                 + "集 | next=" + d.nextId);
         say("正在播放" + title + "，共" + urls.length + "集。");
+        lastDramaKw = kw;
+        lastDramaAt = System.currentTimeMillis();
         TvActivity.openDrama(this, title, urls, names, d.nextId, pick.source);
     }
 
@@ -1338,7 +1383,7 @@ public class AssistantService extends Service {
         int bx = 70 * sw / 1280, by = 533 * shh / 800;   // 左侧导航的空白处，用来挪焦点
         int x  = 45 * sw / 1280, y  = 708 * shh / 800;   // 左下「扫码」
 
-        String[] how = {"直点", "先左滑退播放页", "冷启一次回首页"};
+        String[] how = {"直点", "先左滑退播放页", "退到首页重试"};
         for (int r = 0; r < how.length; r++) {
             if (r == 1) {
                 Log.i(TAG, "hg round 1: leave player with right-to-left swipe");
@@ -1347,12 +1392,13 @@ public class AssistantService extends Service {
                  + (80 * sw / 1280) + " " + (400 * shh / 800) + " 300; sleep 2");
             }
             if (r == 2) {
-                // 左滑一般只退到「详情页」，而详情页上同样没有「扫码」——实测三轮
-                // 全空就是这么来的。只有冷启动才稳定落在首页，所以这一档干脆重来，
-                // 反正上一部已经不要了。
-                Log.i(TAG, "hg round 2: cold restart back to home");
-                sh("am force-stop " + HG_PKG + "; sleep 2; "
-                 + "am start -n " + HG_PKG + "/.MainActivity; sleep 6");
+                // 这一档以前是 am force-stop 再启动，好处是必然落在首页，代价是把正在
+                // 播的那集直接杀掉，屏幕上连着闪启动画面——用户看到的就是「反复重开」。
+                // 现在只按一次返回：上一档左滑已经把播放页退成详情页，再退一步就是首页。
+                // 万一按过了头把 App 退掉，下面这个 hgLaunch 会把它拉回来。
+                Log.i(TAG, "hg round 2: back to home without killing app");
+                sh("input keyevent 4; sleep 2");
+                if (!hgForeground()) hgLaunch(0, 6);
             }
 
             // 焦点停在热门卡片上时，第一下点「扫码」只会把焦点挪开，所以先点一下空白
@@ -1384,6 +1430,29 @@ public class AssistantService extends Service {
 
     /** 遥控台地址。token 只在红果进程重启时重生成，所以本进程内能复用就复用 */
     static String hgBaseCache = "";
+
+    /** 上次把红果拉到前台的时刻，用来节流 */
+    static long hgLaunchAt = 0;
+
+    /**
+     * 把红果拉到前台，按最小间隔节流。
+     *
+     * 一次点播里原本有三处都会 am start（主流程两处 + 兜底梯最后一档），实测
+     * 一句话能让同一个界面被 resume 三次以上，屏幕上就是「反复重开」。同一实例
+     * 上再 start 一次其实只是 onNewIntent，什么也不会重来，纯属多余动作。
+     *
+     * @param minGapMs 距上次拉起不足这个毫秒数就跳过；0 表示不节流
+     */
+    void hgLaunch(long minGapMs, int sleepMs) {
+        long now = System.currentTimeMillis();
+        if (minGapMs > 0 && hgLaunchAt > 0 && now - hgLaunchAt < minGapMs) {
+            Log.i(TAG, "hg launch skipped (+" + (now - hgLaunchAt) + "ms)");
+            return;
+        }
+        hgLaunchAt = now;
+        Log.i(TAG, "hg launch");
+        sh("am start -n " + HG_PKG + "/.MainActivity; sleep " + sleepMs);
+    }
 
     /**
      * 地址落盘。
@@ -1586,7 +1655,7 @@ public class AssistantService extends Service {
         if (base.length() == 0 && !fresh) {
             if (!hgForeground()) {
                 Log.i(TAG, "hg: bring to front");
-                sh("am start -n " + HG_PKG + "/.MainActivity; sleep 4");
+                hgLaunch(8000, 4);
             }
             base = hgUrlFromHeap();
         }
@@ -1595,9 +1664,7 @@ public class AssistantService extends Service {
         // 四、进程全新（遥控服务压根没起）才点一次「扫码」。这里直接调 hgControlUrl，
         // 不走 hgBase——否则它会再读一遍堆，又白等 5 秒。
         if (base.length() == 0) {
-            if (!hgForeground()) {
-                sh("am start -n " + HG_PKG + "/.MainActivity; sleep 4");
-            }
+            if (!hgForeground()) hgLaunch(8000, 4);
             base = hgControlUrl(sw, shh);
             if (base.length() > 0) { hgBaseCache = base; hgPrefSet("hg_base", base); }
         }
