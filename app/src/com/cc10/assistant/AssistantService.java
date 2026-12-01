@@ -123,23 +123,39 @@ public class AssistantService extends Service {
         return START_STICKY;
     }
 
+    /** 判断这行是否只是纯唤醒词（用户还没开口） */
+    boolean isWakeOnly(String line) {
+        int ci = line.indexOf(",clean=");
+        if (ci < 0) return true; // 无 clean 字段时退回原行为
+        String clean = line.substring(ci + 7).trim();
+        // 去掉可能的尾部残留
+        int sp = clean.indexOf(' ');
+        if (sp > 0) clean = clean.substring(0, sp);
+        return clean.length() == 0;
+    }
+
     void startLogcatReader() {
         Thread t = new Thread(new Runnable() { public void run() {
+            // lastSession 提到外层：logcat 进程重启后不会重复处理同一 session
+            String lastSession = "";
             while (true) {
                 try {
                     java.lang.Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "logcat -v time NativeClientCallback:V VadStateMachine:V *:S"});
                     BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
                     String line;
                     String marker = "finish=1, asr=";
-                    String lastSession = "";
                     while ((line = r.readLine()) != null) {
                         if (line.contains("dirty=\u5929\u732b\u7cbe\u7075")) {
-                            long now = System.currentTimeMillis();
-                            if (!wakeAcked || now - wakeAckTime > WAKE_ACK_TIMEOUT_MS) {
-                                wakeAcked = true;
-                                wakeAckTime = now;
-                                Log.i(TAG, "wake -> play ack");
-                                playWake();
+                            // clean 为空说明用户只喊了唤醒词、还没开口，才应答「我在」
+                            // clean 非空说明已在说话，此时插话会盖住用户声音
+                            if (isWakeOnly(line)) {
+                                long now = System.currentTimeMillis();
+                                if (!wakeAcked || now - wakeAckTime > WAKE_ACK_TIMEOUT_MS) {
+                                    wakeAcked = true;
+                                    wakeAckTime = now;
+                                    Log.i(TAG, "wake -> play ack");
+                                    playWake();
+                                }
                             }
                         }
                         int idx = line.indexOf(marker);
