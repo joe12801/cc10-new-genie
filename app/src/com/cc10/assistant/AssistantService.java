@@ -36,6 +36,10 @@ public class AssistantService extends Service {
     volatile String lastOfficialText = "";
     /** 是否正在等待官方答复（只有 true 时收到的 Speak 文本才算答复） */
     volatile boolean awaitingOfficial = false;
+    /** 本轮查询开始时间：仅用于日志排查 */
+    volatile long queryStartTime = 0;
+    /** 轮次序号：每次 ASR 递增，用于判定答复是否属于当前轮 */
+    volatile int querySeq = 0;
     static final long OFFICIAL_WAIT_MS = 8000L;
     /** 命中这些词的查询优先交给天猫精灵官方处理 */
     static final String[] OFFICIAL_KEYS = {
@@ -223,6 +227,7 @@ public class AssistantService extends Service {
      * 拿到则朗读并返回 true；超时返回 false 交由大模型兜底。
      */
     boolean waitAndSpeakOfficial() {
+        final int mySeq = querySeq;
         long deadline = System.currentTimeMillis() + OFFICIAL_WAIT_MS;
         awaitingOfficial = true;
         try {
@@ -230,12 +235,16 @@ public class AssistantService extends Service {
                 String r = officialReply;
                 if (r != null) {
                     officialReply = null;
+                    // 若期间又来了新一轮查询，这条答复已过期，丢弃
+                    if (querySeq != mySeq) {
+                        Log.i(TAG, "official reply stale, drop");
+                        return false;
+                    }
                     try {
                         speak(r);
                     } catch (Exception e) { Log.e(TAG, "speakOfficial", e); }
                     return true;
                 }
-                // 50ms 轮询：官方答复通常 300~500ms 到达，过长间隔会明显拖慢响应
                 try { Thread.sleep(50); } catch (Exception ignored) {}
             }
             return false;
@@ -306,6 +315,12 @@ public class AssistantService extends Service {
                                     wakeAcked = false;
                                     // 新一轮查询开始，丢弃上一轮残留的官方答复
                                     officialReply = null;
+                                    lastOfficialText = "";
+                                    queryStartTime = System.currentTimeMillis();
+                                    querySeq++;
+                                    // 立刻开启收集窗口：官方答复可能早于 handle() 执行就到，
+                                    // 若等到 handle() 里才置位会漏掉
+                                    awaitingOfficial = true;
                                     Log.i(TAG, "asr: " + text);
                                     handle(text);
                                 }
@@ -323,22 +338,23 @@ public class AssistantService extends Service {
 
     void handle(final String text) {
         exec.submit(new Runnable() { public void run() {
+          try {
             try {
                 reloadConfigIfChanged();
                 Log.i(TAG, "query: " + text);
                 if (text.contains("换个话题") || text.contains("重新开始") || text.contains("清除记忆") || text.contains("忘记之前")) {
+                    awaitingOfficial = false;
                     chatHistory = new JSONArray();
                     speak("好的，我们重新开始。");
                     return;
                 }
-                if (isControl(text)) { doControl(text); return; }
-                if (isMusic(text)) { handleMusic(text); return; }
+                if (isControl(text)) { awaitingOfficial = false; doControl(text); return; }
+                if (isMusic(text)) { awaitingOfficial = false; handleMusic(text); return; }
                 boolean wasPlaying = music.isPlaying();
                 if (wasPlaying) music.pause();
                 // 实时数据类问题（天气/股票/限行等）交给天猫精灵官方技能，
                 // 从 logcat 读它生成的答复文字，再用我们的 TTS 播报。
                 if (shouldUseOfficial(text)) {
-                    officialReply = null;
                     boolean got = waitAndSpeakOfficial();
                     if (got) {
                         Log.i(TAG, "reply source: official");
@@ -346,6 +362,9 @@ public class AssistantService extends Service {
                         return;
                     }
                     Log.i(TAG, "official timeout, fallback to LLM");
+                } else {
+                    // 非官方技能问题，立刻关闭收集窗口，避免误收精灵的闲聊
+                    awaitingOfficial = false;
                 }
                 String reply = askLLM(text);
                 Log.i(TAG, "reply: " + reply);
@@ -355,6 +374,9 @@ public class AssistantService extends Service {
                 Log.e(TAG, "handle", e);
                 try { speak("抱歉，出错了。"); } catch (Exception ignored) {}
             }
+          } finally {
+                awaitingOfficial = false;
+          }
         }});
     }
 
