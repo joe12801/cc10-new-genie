@@ -32,6 +32,8 @@ public class AssistantService extends Service {
     volatile long sleepUntil = 0;
     /** 静默期内最近一次唤醒的时间，用于「连喊两声」快速恢复 */
     volatile long sleepWakeAt = 0;
+    /** 最近一次检测到唤醒词的时刻，用于给「静默期刚喊完唤醒词」留一个处理宽限窗口 */
+    volatile long wakeSeenAt = 0;
     volatile boolean audioApplied = false;
     volatile long cfgMtime = -1;
 
@@ -433,17 +435,14 @@ public class AssistantService extends Service {
                             if (isWakeOnly(line)) {
                                 long now = System.currentTimeMillis();
                                 if (sleeping()) {
-                                    // 静默期：一句都不出声。连喊两声（8 秒内）才把它叫醒，
-                                    // 这样半夜的误唤醒不会突然冒出一句「我在」。
-                                    if (sleepWakeAt > 0 && now - sleepWakeAt <= 8000) {
-                                        sleepUntil = 0;
-                                        sleepWakeAt = 0;
-                                        Log.i(TAG, "sleep: wake x2 -> resume");
-                                        playWake();
-                                    } else {
-                                        sleepWakeAt = now;
-                                        Log.i(TAG, "sleep: wake ignored (1st)");
-                                    }
+                                    // 静默期：喊一声唤醒词就恢复。
+                                    // 之前要求「8 秒内连喊两声」，用户根本不知道这条规则，
+                                    // 喊一次没反应就直接判定「坏了」。会话边界应当是：
+                                    // 说再见 = 本次结束，喊唤醒词 = 下一次开始。
+                                    sleepUntil = 0;
+                                    wakeSeenAt = now;
+                                    Log.i(TAG, "sleep: wake -> resume");
+                                    playWake();
                                 } else if (!wakeAcked || now - wakeAckTime > WAKE_ACK_TIMEOUT_MS) {
                                     wakeAcked = true;
                                     wakeAckTime = now;
@@ -499,7 +498,7 @@ public class AssistantService extends Service {
                     if (text.contains("醒醒") || text.contains("起来") || text.contains("别睡了")
                             || text.contains("取消") || text.contains("恢复")) {
                         sleepUntil = 0;
-                        sleepWakeAt = 0;
+                        wakeSeenAt = System.currentTimeMillis();
                         Log.i(TAG, "sleep: resume by voice -> " + text);
                         say("我在。");
                     } else {
@@ -756,7 +755,13 @@ public class AssistantService extends Service {
 
     // ---------------- 告别 / 静默 ----------------
 
-    boolean sleeping() { return sleepUntil > System.currentTimeMillis(); }
+    boolean sleeping() {
+        long now = System.currentTimeMillis();
+        if (sleepUntil <= now) return false;
+        // 刚喊过唤醒词后的 10 秒内放行：logcat 里 asr 行可能比唤醒行先到，
+        // 不设宽限的话这一轮会被静默逻辑吞掉，表现为「喊了没反应」。
+        return now - wakeSeenAt > 10000;
+    }
 
     /**
      * 「再见」= 收工。说的是让我们闭嘴，而不是聊一句再见。
@@ -784,9 +789,10 @@ public class AssistantService extends Service {
         try { min = Integer.parseInt(cfg("goodbye_minutes", "30")); } catch (Exception ignored) {}
         if (min < 1) min = 1;
         sleepUntil = System.currentTimeMillis() + min * 60000L;
+        wakeSeenAt = 0;
         sleepWakeAt = 0;
         Log.i(TAG, "goodbye -> sleep " + min + " min");
-        say("好的，我先退下了。要叫我的话，连喊两声我的名字。");
+        say("好的，我先退下了。叫我我就来。");
     }
 
     // ---------------- 音量 ----------------
