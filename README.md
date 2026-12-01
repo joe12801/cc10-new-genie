@@ -348,6 +348,35 @@ key 放 `server/yt_key.txt`（已 gitignore），缓存记录写 `yt_ready.json`
 
 换成 SVIP 的 cookie 后这条会自动变快，代码不用改（`mbps` 会自己上去）。
 
+### 夸克：优先让电视上的 App 自己播（quark_app.py）
+
+电视装了夸克网盘 TV 版（`com.quark.yun.tv`）之后，**不用再代理 HLS**：
+API 转存过去的文件会直接出现在 App 的列表里，点开就是 App 自己的播放器 ——
+1080p、带字幕、能拖，比非会员那路 480p 转码流强得多。
+
+链路：`/qapp/play?wd=沙丘2`
+1. `quark_source.prepare()` 搜片 + 转存（约 7 秒，接口）
+2. `quark_app.play()` 用 adb 操作电视（约 16 秒）：
+   `am force-stop` 冷启动（转存的新文件要重新加载才看得见）→ `uiautomator dump`
+   读列表文字和坐标 → 按文件名前缀匹配 → `input tap` 点开
+3. 失败就返回 `ok:false`，客户端自动退回 `/qc.m3u8` 那条 API 链路
+
+踩过的坑：
+
+- **快应用的 text 都带 `[C@1a784f` 前缀**，匹配前必须剥掉。
+- **文件名是截断显示的**（`...Atmos.H.264.m`），所以只拿前 14 个字符去比，
+  而且要 `rsplit("/")` 切掉 `目录/` 前缀 —— 否则拿目录名去找，永远找不到。
+- **冷启动会停在「最近观看」**，那里只有一两项，必须先点「全部文件」tab。
+  判断依据是右上角有没有「仅视频 / 排序视图」。
+- **控制键**：`MEDIA_PLAY_PAUSE(85)` 不认，按了毫无反应；`DPAD_CENTER(23)` 才是
+  播放页的开关（出控制条 + 暂停/继续）。退出要按两次 BACK。
+- **静音循环会把 App 的声音也压掉**（声音在别人进程里）。所以要给一段
+  `quarkAppUntil` 解锁窗口，再用 `isMusicActive()` 兜住「用户提前退出」。
+- **adb 黑窗口**：服务是 pythonw 起的，子进程默认会新建控制台，每次 dump 闪一下。
+  所有 `subprocess.run` 都加了 `creationflags=CREATE_NO_WINDOW`。
+
+一个前提：这条依赖 PC 上的 adb 连着电视。adb 断了会退回 API 链路（480p），不会没画面。
+
 ## 怎么用语音触发（以及为什么曾经「说了没反应」）
 
 两步，缺一不可：

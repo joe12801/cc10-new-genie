@@ -116,6 +116,17 @@ public class AssistantService extends Service {
      * 需要静态地把窗口续上。
      */
     static     volatile long musicUnlockUntil = 0;
+    /**
+     * 夸克 App 播放窗口。
+     *
+     * 这条链路是电视上的夸克网盘 App 自己解码出声，声音在**别人的进程**里；
+     * 我们的静音循环如果照常把 MUSIC/TTS 压到 0，App 也会跟着没声（实测）。
+     * 所以给一段时间无条件解锁，再用 isMusicActive 兜住「用户提前退出 App」的情况。
+     */
+    static     volatile long quarkAppUntil = 0;
+    static     volatile long quarkAppGrace = 0;
+    /** 最近一次听到系统有音乐在响。暂停后还要能接住「继续」，所以留 5 分钟 */
+    static     volatile long quarkAppSeen = 0;
     volatile long lastUnlockLog = 0;
     /** 解锁期间最后一次写音量的时间（读回来的值不可信，只能限频重写） */
     volatile long lastUnlockApply = 0;
@@ -162,14 +173,19 @@ public class AssistantService extends Service {
          * 解锁条件从「4 小时定时窗口」收紧到「真的在看片」：
          * 之前每次点电影都无条件放开 4 小时，片看完 / 没搜到 / 直接退出后
          * 精灵那组音频流仍然是正常音量，官方播报就全漏出来了。
-         * 现在只有两种情况解锁：
+         * 现在只有三种情况解锁：
          *   1) 点播流程刚启动的短暂窗口（搜索、起播这几秒）
          *   2) 我们自己的全屏播放器正停在电影模式
+         *   3) 夸克 App 正在放（声音不在我们进程里，压了就是静音）
          * nPlayer 接管时会单独续一个窗口（见 TvActivity.fallbackToNPlayer）。
          */
-        boolean unlockMusic = System.currentTimeMillis() < musicUnlockUntil
-                || TvActivity.isMoviePlaying();
         long now = System.currentTimeMillis();
+        boolean active = am.isMusicActive();
+        if (active) quarkAppSeen = now;
+        boolean inQuarkApp = now < quarkAppUntil && (now < quarkAppGrace || active);
+        if (inQuarkApp) quarkAppGrace = now + 15000;   // 片头缓冲完就不用再看 grace
+        boolean unlockMusic = now < musicUnlockUntil
+                || TvActivity.isMoviePlaying() || inQuarkApp;
         if (now - lastUnlockLog > 5000) {
             lastUnlockLog = now;
             Log.w(TAG, "mute tick unlock=" + unlockMusic + " until=" + musicUnlockUntil
@@ -691,6 +707,7 @@ public class AssistantService extends Service {
                     return;
                 }
                 if (isVolumeControl(text)) { awaitingOfficial = false; doVolumeControl(text); return; }
+                if (quarkAppControl(text)) { awaitingOfficial = false; return; }
                 if (isMovieControl(text)) { awaitingOfficial = false; doMovieControl(text); return; }
                 if (isControl(text)) { awaitingOfficial = false; doControl(text); return; }
                 if (isTvControl(text)) { awaitingOfficial = false; doTvControl(text); return; }
@@ -967,6 +984,9 @@ public class AssistantService extends Service {
         // 明确说 YouTube/油管 才走这条：YouTube 上没有院线片，搜「沙丘2」只会
         // 拿到预告和影评，播了就是坑，所以不做默认兜底。
         if (isYoutube(text)) { playYoutube(kw); return; }
+        // 电视上装了夸克网盘 TV 版就让它自己播：1080p、带字幕、能拖，比我们
+        // 代理非会员那路 480p 转码流稳。失败（没装/没登录/列表里找不到）再走 API。
+        if (wantQuark && playQuarkApp(kw)) return;
 
         // 搜索通常要几秒，先给个等待画面，否则用户会以为没反应
         try { TvActivity.openLoading(this, "正在查找：" + kw); } catch (Exception ignored) {}
@@ -1109,6 +1129,90 @@ public class AssistantService extends Service {
             TvActivity.openExternal(this, it.url);
         } else {
             TvActivity.openUrl(this, it.name, it.url);
+        }
+    }
+
+    /**
+     * 让电视上的夸克网盘 App 自己播。
+     *
+     * 和 API 代理那条的区别：服务端仍然负责「搜片 + 转存」（7 秒，靠接口），
+     * 但**播放交给 App**（PC 端用 adb 在列表里点开那个文件，约 16 秒）。
+     * 换来的是 1080p + 字幕 + 能拖，而不是非会员的 480p 转码流。
+     *
+     * 任何一步失败都返回 false，让调用方退回原来的 API 链路 —— 宁可慢，不能不出画面。
+     */
+    boolean playQuarkApp(String kw) {
+        if (!"1".equals(cfg("quark_app", "1"))) return false;
+        try {
+            try { TvActivity.openLoading(this, "正在夸克网盘找：" + kw); } catch (Exception ignored) {}
+            musicUnlockUntil = System.currentTimeMillis() + 2 * 60 * 1000L;
+            silenceStreams();
+            if (music.isActive()) music.stop();
+            if (live != null) { try { live.stop(); } catch (Exception ignored) {} }
+
+            String url = movieService() + "/qapp/play?wd=" + URLEncoder.encode(kw, "UTF-8");
+            String body = httpText(url, 8192, 90000);
+            if (body == null) { Log.i(TAG, "qapp: 服务端没响应"); return false; }
+            JSONObject j = new JSONObject(body);
+            if (!j.optBoolean("ok")) {
+                Log.i(TAG, "qapp miss: " + j.optString("msg") + " | " + body);
+                return false;
+            }
+            Log.i(TAG, "qapp ok: " + j.optString("hit") + " | file=" + j.optString("file"));
+            quarkAppUntil = System.currentTimeMillis() + 3 * 60 * 60 * 1000L;
+            quarkAppGrace = System.currentTimeMillis() + 60 * 1000L;
+            say("正在夸克网盘播放" + shortTitle(j.optString("name"), kw) + "。");
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "qapp failed", e);
+            return false;
+        }
+    }
+
+    /**
+     * 夸克 App 自己在放片时，把控制词翻成遥控器键。
+     *
+     * App 的播放不进我们的播放器，TvActivity.isMoviePlaying() 是 false，原来的
+     * 控制流程一个字都不会响应。所以这里单独接：满足「刚点过夸克 App」+
+     * 「最近 5 分钟内确实有声音」才认，避免把「播放周杰伦」这种点播吞掉。
+     */
+    boolean quarkAppControl(String t) {
+        if (t == null) return false;
+        long now = System.currentTimeMillis();
+        if (now > quarkAppUntil || now - quarkAppSeen > 5 * 60 * 1000L) return false;
+        if (t.length() > 10) return false;      // 长句是别的意图，别抢
+
+        int code = -1;
+        String act = "";
+        // 实测：MEDIA_PLAY_PAUSE(85) 快应用不认，按了没反应；DPAD_CENTER(23) 才是
+        // 播放页的开关 —— 按一下出控制条并暂停，再按一下继续。
+        if (t.contains("暂停") || t.contains("停一下") || t.contains("定住")) {
+            code = 23; act = "暂停";
+        } else if (t.contains("继续") || t.contains("接着") || t.contains("恢复")) {
+            code = 23; act = "继续";
+        } else if (t.contains("退出") || t.contains("关掉") || t.contains("关闭") || t.contains("不看了")) {
+            code = 4; act = "退出";
+        } else if (t.contains("快进") || t.contains("前进") || t.contains("下一段")) {
+            code = 22; act = "快进";
+        } else if (t.contains("快退") || t.contains("后退") || t.contains("上一段")) {
+            code = 21; act = "快退";
+        }
+        if (code < 0) return false;
+        String base = movieService() + "/qapp/key?k=";
+        try {
+            httpText(base + code, 256, 5000);
+            Log.i(TAG, "qapp key " + code + " (" + act + ")");
+            if (code == 4) {
+                // 播放页的返回要按两次：第一下只收起控制条，第二下才真的退
+                Thread.sleep(700);
+                httpText(base + 4, 256, 5000);
+                quarkAppUntil = 0;
+                musicUnlockUntil = 0;
+            }
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "qapp key failed", e);
+            return false;
         }
     }
 
@@ -2401,10 +2505,15 @@ public class AssistantService extends Service {
 
     /** 取文本（限大小，防止把整个电影当文本拉下来） */
     String httpText(String url, int max) throws Exception {
+        return httpText(url, max, 8000);
+    }
+
+    /** 点播网盘要等服务端转存 + adb 点屏幕，默认 8 秒的读超时远不够 */
+    String httpText(String url, int max, int readMs) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         try {
             c.setConnectTimeout(5000);
-            c.setReadTimeout(8000);
+            c.setReadTimeout(readMs);
             c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 8.1) AppleWebKit/537.36");
             int code = c.getResponseCode();
             if (code < 200 || code >= 300) return null;

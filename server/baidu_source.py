@@ -223,7 +223,8 @@ def transfer(sid, pwd=""):
         cmd += ["-p", pwd]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=240)
+                           errors="replace", timeout=240,
+                           creationflags=(0x08000000 if os.name == "nt" else 0))
     except subprocess.TimeoutExpired:
         raise RuntimeError("转存超时")
     out = (r.stdout or "") + (r.stderr or "")

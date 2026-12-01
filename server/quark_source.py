@@ -544,6 +544,39 @@ def _pick(files):
     return sorted(files, key=key)[0] if files else None
 
 
+def prepare(title, max_probe=3):
+    """
+    只做「搜 + 转存」，不取转码流。
+
+    给电视上的夸克 App 播放用：转存过去的文件会直接出现在 App 的列表里，
+    由客户端点开就行 —— App 自带播放器给的是 1080p，比我们代理 m3u8（非会员
+    只有 480p）稳得多，也不用服务端转发分片。
+
+    @return {"name", "file", "fid", "size"}
+    """
+    if not logged_in():
+        raise QuarkError("没有夸克登录态")
+    cands = candidates(title)
+    if not cands:
+        raise QuarkError("没搜到分享")
+    last = None
+    for c in cands[:max_probe]:
+        try:
+            tok = stoken(c["sid"], c.get("pwd") or "")
+            files = _videos(c["sid"], tok)
+            if not files:
+                raise QuarkError("分享里没有视频文件")
+            f = _pick(files)
+            fid = _save_cached(c["sid"], tok, f)
+            return {"name": _title_of(c, title), "file": f.get("name") or "",
+                    "fid": fid, "size": f.get("size") or 0}
+        except Exception as e:
+            last = e
+            print("[quark] prepare 跳过 %s: %s" % (c["sid"], e))
+            continue
+    raise QuarkError("分享都拿不到文件：%s" % last)
+
+
 def resolve(item, want_title="", host=""):
     """
     一条分享 -> 能播的条目。取不到就抛 QuarkError。

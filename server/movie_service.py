@@ -47,6 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import baidu_source
 import drama_service
+import quark_app
 import quark_source
 
 PORT = 8897
@@ -905,6 +906,30 @@ class H(BaseHTTPRequestHandler):
                     self._json({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}, 502)
                     return
                 self._json({"ok": True, "wd": wd, "count": len(items), "items": items})
+                return
+
+            # ---------- 夸克 App 内播放 ----------
+            # 电视上装了夸克网盘 TV 版，就没必要再代理 HLS：转存过去的文件直接
+            # 出现在 App 列表里，点开是 App 自己的播放器（1080p、带字幕、能拖）。
+            # 这条要先转存（3~10 秒）再用 adb 点屏幕，整段 15 秒左右。
+            if u.path == "/qapp/play":
+                if not wd:
+                    self._json({"ok": False, "msg": "缺少 wd"}, 400)
+                    return
+                try:
+                    info = quark_source.prepare(wd)
+                except Exception as e:
+                    self._json({"ok": False, "stage": "prepare",
+                                "msg": "%s: %s" % (type(e).__name__, e)}, 502)
+                    return
+                r = quark_app.play(info["file"])
+                r.update({"name": info["name"], "file": info["file"]})
+                self._json(r)
+                return
+
+            if u.path == "/qapp/key":
+                code = (q.get("k") or ["23"])[0].strip()
+                self._json(quark_app.key(code))
                 return
 
             # ---------- 百度片源 ----------
