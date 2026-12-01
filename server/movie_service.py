@@ -32,8 +32,10 @@ sources 为空时返回 demo 测试片（开源动画电影 Big Buck Bunny 的�
 python movie_service.py
 pythonw movie_service.py
 """
+import difflib
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -89,15 +91,15 @@ def overseas():
 
 def load_conf():
     if not os.path.exists(CONF_PATH):
-        return {"sources": [], "demo": True}
+        return {"sources": [], "demo": False}
     try:
         with open(CONF_PATH, "r", encoding="utf-8") as f:
             c = json.load(f)
         c.setdefault("sources", [])
-        c.setdefault("demo", True)
+        c.setdefault("demo", False)   # 默认关：搜不到就报没找到，别拿测试片顶包
         return c
     except Exception:
-        return {"sources": [], "demo": True}
+        return {"sources": [], "demo": False}
 
 
 def remote_sources(url):
@@ -141,16 +143,21 @@ def all_sources(conf):
     """
     本地手填的源排在最前面，远程清单按 priority 追加。
 
-    allow 是源名白名单：清单里 78 个源实测只有十几个在「境外出口」下能通
-    （其余要么搜索超时，要么播放地址返回 403「The region has been denied」）。
-    白名单为空表示不过滤。
+    allow 是实测白名单（见 pick_sources.py 的打分）：名单里的源按名单顺序
+    排到最前，名单外的留在后面当补充。
+    - 境外出口：名单外的源基本全挂（403 region denied），直接砍掉；
+    - 国内出口：名单外的源偶有可用，但顺序靠后，会被 max_sources 截断，
+      等于「优先用好的，剩下的当备胎」。
     """
     src = list(conf.get("sources") or [])
     src.extend(remote_sources(conf.get("remote_list")))
     allow = conf.get("allow") or []
-    if allow and overseas():
-        keep = set(allow)
-        src = [s for s in src if s.get("name") in keep]
+    if allow:
+        rank = {n: i for i, n in enumerate(allow)}
+        src.sort(key=lambda s: rank.get(s.get("name"), len(allow) + 1000))
+        if overseas():
+            keep = set(allow)
+            src = [s for s in src if s.get("name") in keep]
     return src
 
 
@@ -228,11 +235,37 @@ def query_source(src, wd):
             "line": best["line"],
             "episodes": best["episodes"][:80],   # 剧集多时截断，避免响应过大
         })
+        if len(items) >= 30:      # 单个源 30 条足够，多的都是噪音
+            break
     return items
+
+
+def _norm_title(wd):
+    """清理搜索词里的话尾巴。
+
+    「我想看战狼这部电影」这类问法，客户端切词后常残留「战狼这部」，
+    采集接口对脏词并不严格，会把最新入库的剧集一股脑返回（实测搜「战狼这部」
+    第一条是《第五名发家》）。这里统一去掉指代后缀，且在查源之前就去。
+    """
+    wd = (wd or "").strip()
+    for j in ("这部电影", "那部电影", "这个电影", "那个电影",
+              "这部影片", "那部影片", "这部片子", "那部片子",
+              "这部片", "那部片", "这个片", "那个片"):
+        wd = wd.replace(j, "")
+    for t in ("这部", "那部", "一部"):
+        if wd.endswith(t) and len(wd) > len(t) + 1:
+            wd = wd[:-len(t)]
+    wd = wd.replace(" ", "").strip()
+    # 去掉「电影/影片/片子」只在结尾，避免「电影女孩」这种片名被改坏
+    for t in ("电影", "影片", "片子", "电视剧"):
+        if wd.endswith(t) and len(wd) > len(t):
+            wd = wd[:-len(t)]
+    return wd.strip()
 
 
 def search(wd, limit=12):
     conf = load_conf()
+    wd = _norm_title(wd) or (wd or "").strip()
     sources = all_sources(conf)
     # 78 个源全查会慢到没法用，按 priority 挑前若干个并发查就够
     try:
@@ -246,7 +279,7 @@ def search(wd, limit=12):
         # 不用 with：with 退出时会等所有线程跑完，最慢的源能把整体拖到 20 秒以上。
         # 这里最多等 BUDGET 秒，到点就用手上已有的结果，慢源让它自己跑完丢弃。
         BUDGET = 9
-        ex = ThreadPoolExecutor(max_workers=min(8, len(sources)))
+        ex = ThreadPoolExecutor(max_workers=min(12, len(sources)))
         futs = {ex.submit(query_source, s, wd): s for s in sources}
         try:
             for fu in as_completed(futs, timeout=BUDGET):
@@ -268,22 +301,114 @@ def search(wd, limit=12):
             pass           # 超时：有多少算多少
         ex.shutdown(wait=False)
 
-    # 按片名相关度粗排：完全相同的排前面，其次包含关键词的
+    # 相关度排序：完全相同 > 前缀吻合 > 包含关键词 > 关键词包含它 > 字面相似。
+    # 采集接口普遍不做严格匹配，标题对不上的一律丢掉 —— 宁可报没找到，
+    # 也不能让「战狼」播成《第五名发家》。
+    # 同档之内按 allow 里的源质量排（魔都/非凡在前），否则每次搜索的顺序
+    # 取决于哪个源先返回，同一部片会在不同源之间乱跳。
+    rank = {n: i for i, n in enumerate(conf.get("allow") or [])}
+
     def score(it):
-        n = it.get("name", "")
+        n = (it.get("name") or "").strip()
+        sr = rank.get(it.get("source") or "", 99)
+        if not n:
+            return (9, sr, 1.0)
         if n == wd:
-            return 0
+            return (0, sr, 0.0)
+        if n.startswith(wd):
+            return (1, sr, float(len(n)))
         if wd in n:
-            return 1
+            return (2, sr, float(len(n)))
         if n in wd:
-            return 2
-        return 3
+            return (3, sr, float(len(n)))
+        r = difflib.SequenceMatcher(None, wd, n).ratio()
+        if r >= 0.5:
+            return (4, sr, -r)
+        return (9, sr, -r)
+
     results.sort(key=score)
+    matched = [it for it in results if score(it)[0] < 9]
+    dropped = len(results) - len(matched)
+    if dropped:
+        print("[search] %s: 丢弃 %d 条不相关结果" % (wd, dropped))
+    results = matched
 
     if not results and conf.get("demo"):
         results = [DEMO]
 
     return results[:limit]
+
+
+def _origin(url):
+    p = urllib.parse.urlparse(url)
+    port = ":%d" % p.port if p.port else ""
+    return "%s://%s%s" % (p.scheme, p.hostname, port)
+
+
+def _absolutize(path, ref):
+    """把 m3u8 里的一行路径补成完整 URL。"""
+    if path.startswith("http://") or path.startswith("https://"):
+        return path
+    if path.startswith("//"):
+        return urllib.parse.urlparse(ref).scheme + ":" + path
+    if path.startswith("/"):
+        return _origin(ref) + path
+    return ref[:ref.rfind("/") + 1] + path
+
+
+def rewrite_playlist(url):
+    """
+    抓 m3u8 并把里面的路径补成绝对地址。
+
+    采集站有两套写法，实测同一批 CMS 模板出来的站都用第二种：
+      ① 相对路径              3000k/hls/mixed.m3u8
+      ② 省略域名的绝对路径     /2024.../hls/index.m3u8
+    第二种播放器会拼成 .../hls/2024.../index.m3u8 然后 404 —— MT8167 上表现为
+    「画面不出来」或 nPlayer 的「此文件不可播放：110」。
+    魔都、U酷这两个搜索质量最高的源恰好都是第二种，所以点播前先过这里一趟：
+    播放器请求 /hls?u=<原始地址>，拿到的就是补全后的播放列表（分片仍走源站）。
+    """
+    body = _fetch_text(url, 2 * 1024 * 1024)
+    if body is None or "#EXTM3U" not in body:
+        return None
+    # master playlist：跟到具体码率的子列表，省得播放器自己拼错
+    if "#EXT-X-STREAM-INF" in body:
+        sub = None
+        for line in body.splitlines():
+            t = line.strip()
+            if t and not t.startswith("#"):
+                sub = t
+                break
+        if not sub:
+            return None
+        sub_url = _absolutize(sub, url)
+        body = _fetch_text(sub_url, 4 * 1024 * 1024)
+        if body is None or "#EXTINF" not in body:
+            return None
+        url = sub_url
+
+    out = []
+    for line in body.splitlines():
+        t = line.strip()
+        if not t:
+            out.append("")
+            continue
+        if t.startswith("#"):
+            if 'URI="' in t:
+                def _rep(m):
+                    return 'URI="%s"' % _absolutize(m.group(1), url)
+                t = re.sub(r'URI="([^"]+)"', _rep, t)
+            out.append(t)
+            continue
+        out.append(_absolutize(t, url))
+    return "\n".join(out) + "\n"
+
+
+def _fetch_text(url, limit):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        raw = r.read(limit)
+    return raw.decode("utf-8", "ignore")
 
 
 class H(BaseHTTPRequestHandler):
@@ -343,6 +468,24 @@ class H(BaseHTTPRequestHandler):
                 self.send_header("Location", target)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
+                return
+
+            if u.path == "/hls":
+                src = (q.get("u") or [""])[0]
+                if not src.startswith("http"):
+                    self._json({"ok": False, "msg": "缺少 u"}, 400)
+                    return
+                body = rewrite_playlist(src)
+                if body is None:
+                    self._json({"ok": False, "msg": "拉不到播放列表"}, 502)
+                    return
+                raw = body.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(raw)
                 return
 
             self._json({"ok": False, "msg": "unknown path"}, 404)

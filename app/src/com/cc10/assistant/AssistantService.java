@@ -770,10 +770,34 @@ public class AssistantService extends Service {
             "来一部", "来部", "来个", "来一个"
         };
         for (String p : pre) {
-            if (s.startsWith(p)) { s = s.substring(p.length()); break; }
+            if (s.startsWith(p)) { s = s.substring(p.length()).trim(); break; }
         }
-        s = s.replace("电影", "").replace("影片", "").replace("片子", "").replace("一部", "");
-        return s.trim();
+        // 只从尾部剥指代词。以前是无脑 replace("电影","")，
+        // 结果「战狼这部电影」被剥成「战狼这部」，搜出来全是别的片子。
+        // 用尾剥也保住了《这个杀手不太冷》这类把指示词放在片名里的情况。
+        String[] tail = {
+            "这部电影", "那部电影", "这部影片", "那部影片", "这部片子", "那部片子",
+            "这个电影", "那个电影", "这部片", "那部片", "这个片", "那个片",
+            "电影", "影片", "片子", "电视剧", "这部剧",
+            "这部", "那部", "一部"
+        };
+        boolean cut = true;
+        while (cut) {
+            cut = false;
+            for (String x : tail) {
+                // 允许剥到空：「我想看一部电影」剥完只剩「一部」，
+                // 留着它去搜会搜到《一部喜剧》，不如判定为没给片名。
+                if (s.endsWith(x) && s.length() >= x.length()) {
+                    s = s.substring(0, s.length() - x.length()).trim();
+                    cut = true;
+                    break;
+                }
+            }
+        }
+        s = s.replaceAll("\\s+", "").trim();
+        String[] junk = {"一部", "这个", "那个", "这部", "那部", "个", "部"};
+        for (String j : junk) if (s.equals(j)) return "";
+        return s.length() < 2 ? "" : s;   // 单字不可能是片名
     }
 
     /** 电影播放中的控制词（暂停/继续/停止） */
@@ -812,8 +836,9 @@ public class AssistantService extends Service {
     }
 
     /** 处理看电影请求：搜片 -> 取直链 -> 全屏播放 */
-    void handleMovie(String text) throws Exception {
-        String kw = extractMovieName(text);
+    void handleMovie(String text) throws Exception {        // 片名先用大模型抽，失败再退回规则切词（网络断了也还能用）
+        String kw = llmExtractTitle(text);
+        if (kw.length() == 0) kw = extractMovieName(text);
         if (kw.length() == 0) { speak("你想看什么电影？"); return; }
         movieFlowAt = System.currentTimeMillis();
 
@@ -830,12 +855,13 @@ public class AssistantService extends Service {
 
         MovieClient client = new MovieClient(movieService());
         List<MovieClient.Item> items = client.search(kw);
-        // 精简后搜不到，用原话去掉长前缀再试一次（片名本身以「看」开头的情况）
+        // 按模型给的片名没搜到，用规则切出来的再试一次（两边都可能有偏差）
         if (items.isEmpty()) {
-            String raw = text.replace("电影", "").replace("影片", "")
-                    .replace("我想看", "").replace("我要看", "").replace("我要", "").replace("我想", "")
-                    .replace("播放", "").trim();
-            if (raw.length() > 0 && !raw.equals(kw)) items = client.search(raw);
+            String alt = extractMovieName(text);
+            if (alt.length() > 0 && !alt.equals(kw)) {
+                Log.i(TAG, "movie retry with rule title: " + alt);
+                items = client.search(alt);
+            }
         }
         if (items.isEmpty()) {
             Log.i(TAG, "movie not found: " + kw);
@@ -846,14 +872,219 @@ public class AssistantService extends Service {
             return;
         }
 
-        MovieClient.Item it = items.get(0);
-        Log.i(TAG, "movie: " + it.name + " | " + it.source + " | " + it.url);
-        if (MovieClient.looksLikeSeries(it)) {
-            say("找到" + it.name + "，从" + it.epName + "开始。");
+        // 搜「战狼」会同时回来《战狼2》《战狼之父亲归来》《战狼犬》，谁才是用户要的那部由模型判断。
+        // 但首条标题跟片名完全一致时显而易见，省掉这趟调用（少等一两秒）。
+        MovieClient.Item it;
+        int pick = -1;
+        if (items.get(0).name.equals(kw)) {
+            it = items.get(0);
+            pick = 0;
+            Log.i(TAG, "exact title match, skip pick");
         } else {
-            say("正在播放" + it.name + "。");
+            pick = llmPickItem(kw, items);
+            if (pick >= 0 && pick < items.size()) {
+                it = items.get(pick);
+            } else if (pick == -2) {
+                it = items.get(0);          // 模型不可用：退回服务端排好的第一条
+                pick = 0;
+            } else {
+                // 模型说一条都不像。这时信它：宁可回「没找到」，也不能把《英雄秀》
+                // 当成《英雄》播出去（标题里只是恰好带着片名两个字）。
+                it = null;
+            }
         }
-        TvActivity.openUrl(this, it.name, it.url);
+        if (it == null) {
+            Log.i(TAG, "movie no plausible match for: " + kw + " | top=" + items.get(0).name);
+            musicUnlockUntil = 0;
+            say("没找到" + kw + "，换个说法试试。");
+            TvActivity.closeMovie();
+            if (TvActivity.instance == null) silenceStreams();
+            return;
+        }
+
+        // 片名对上了不代表线路是活的：采集站的直链经常 404 或返回一段 HTML。
+        // 交给播放器才发现（nPlayer 弹「此文件不可播放」）就白等了，所以先探一下，
+        // 播不了就换下一个源的同名片。
+        it = pickPlayable(items, pick, 6, kw);
+        if (it == null) {
+            Log.i(TAG, "movie no playable link for: " + kw);
+            musicUnlockUntil = 0;
+            say("没找到" + kw + "，换个说法试试。");
+            TvActivity.closeMovie();
+            if (TvActivity.instance == null) silenceStreams();
+            return;
+        }
+
+        Log.i(TAG, "movie: " + it.label() + " | " + it.source + " | " + it.url);
+        if (MovieClient.looksLikeSeries(it)) {
+            say("找到" + it.label() + "，从" + it.epName + "开始。");
+        } else {
+            say("正在播放" + it.label() + "。");
+        }
+        // 改写过的播放列表（省略域名的绝对路径）内置播放器吃不下，会卡到超时，
+        // 直接交 nPlayer 秒开。
+        if (it.url.contains("/hls?u=")) {
+            TvActivity.openExternal(this, it.url);
+        } else {
+            TvActivity.openUrl(this, it.name, it.url);
+        }
+    }
+
+    /**
+     * 从候选里挑一条真的能播的。
+     *
+     * 采集站的「有这部片」和「直链能播」是两回事：实测《英雄》在 U酷资源88 上
+     * 给出的 m3u8 是死的，一路走到 nPlayer 才弹「此文件不可播放：110」。
+     * 与其让用户对着黑屏等，不如播放前花一两秒探一下，坏的直接跳过换源。
+     *
+     * @param prefer 优先试的下标（模型选中的那条），其余按顺序补
+     * @param tries  最多试几条，太多会让点播越来越慢
+     */
+    MovieClient.Item pickPlayable(List<MovieClient.Item> items, int prefer, int tries, String kw) {
+        List<MovieClient.Item> order = new ArrayList<MovieClient.Item>();
+        if (prefer >= 0 && prefer < items.size()) order.add(items.get(prefer));
+        for (int i = 0; i < items.size(); i++) if (i != prefer) order.add(items.get(i));
+
+        int n = Math.min(order.size(), Math.max(1, tries));
+        MovieClient.Item proxied = null;      // 需要改写的备选：只能交 nPlayer
+        String proxiedUrl = null;
+        for (int i = 0; i < n; i++) {
+            MovieClient.Item cand = order.get(i);
+            String play = preparePlayableUrl(cand.url);
+            if (play == null) {
+                Log.i(TAG, "dead link, skip: " + cand.label() + " | " + cand.source);
+                continue;
+            }
+            if (!play.contains("/hls?u=")) {
+                // 直连能播的源优先：走内置播放器，语音暂停/继续还能用
+                if (i > 0) Log.i(TAG, "link ok after " + i + " dead/skip: " + cand.label() + " | " + cand.source);
+                cand.url = play;
+                return cand;
+            }
+            if (proxied == null) { proxied = cand; proxiedUrl = play; }
+        }
+        if (proxied != null) {
+            Log.i(TAG, "only rewritten links available, hand to nplayer: " + proxied.label() + " | " + proxied.source);
+            proxied.url = proxiedUrl;
+            return proxied;
+        }
+        return null;
+    }
+
+    /**
+     * 把直链变成播放器真的打得开的地址，返回 null 表示这条死了。
+     *
+     * 采集站的 m3u8 有两套写法（同一批 CMS 模板）：
+     *   ① 相对路径            3000k/hls/mixed.m3u8      播放器自己能拼
+     *   ② 省略域名的绝对路径   /2024.../hls/index.m3u8   播放器会拼成
+     *      .../hls/2024.../index.m3u8 然后 404（nPlayer 报「不可播放：110」）
+     * 魔都、U酷这两个搜索质量最高的源正好是②，AES key 的 URI 也是这种。
+     * 本地改写试过：MediaPlayer 不认带 AES 的本地 m3u8，nPlayer 又读不到应用私有目录。
+     * 所以改成走 PC 端的一层代理 /hls?u=…，拿回来就是补全过的播放列表，
+     * 分片仍然直接走源站，播放器看到的是一条普通 HLS 地址。
+     */
+    String preparePlayableUrl(String url) {
+        if (url == null || url.length() == 0) return null;
+        if (!url.startsWith("http")) return null;
+        try {
+            String body = httpText(url, 512 * 1024);
+            if (body == null) return null;
+            if (!body.contains("#EXTM3U")) {
+                // mp4 这类单文件直接交给播放器，能不能解由它判断
+                return url.toLowerCase().contains(".mp4") ? url : null;
+            }
+            if (!needsRewrite(body, url)) return url;
+
+            String proxied = movieService() + "/hls?u=" + URLEncoder.encode(url, "UTF-8");
+            Log.i(TAG, "playlist needs rewrite -> " + proxied);
+            return proxied;
+        } catch (Exception e) {
+            Log.w(TAG, "prepare fail: " + url + " (" + e.getClass().getSimpleName() + ")");
+            return null;
+        }
+    }
+
+    /**
+     * 播放列表里有没有播放器拼不对的路径。
+     *
+     * 只认「省略域名的绝对路径」（/2024.../x.ts）和指向这种路径的 key。
+     * 普通相对路径（3000k/hls/mixed.m3u8）MediaPlayer 自己能拼对，实测战狼、
+     * 流浪地球这些走非凡的片子都是这样，不必绕代理 —— 少一跳、还能用语音暂停。
+     */
+    boolean needsRewrite(String body, String url) {
+        if (hasBareAbsolute(body)) return true;
+        if (!body.contains("#EXT-X-STREAM-INF")) return false;
+        String sub = firstUriLine(body);
+        if (sub == null) return true;
+        try {
+            String subBody = httpText(absolutize(sub, url), 1024 * 1024);
+            if (subBody == null || !subBody.contains("#EXTINF")) return true;
+            return hasBareAbsolute(subBody);
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    boolean hasBareAbsolute(String body) {
+        for (String line : body.split("\n")) {
+            String t = line.trim();
+            if (t.length() == 0) continue;
+            if (t.startsWith("#")) {
+                if (t.contains("URI=\"/")) return true;
+                continue;
+            }
+            if (t.startsWith("/") && !t.startsWith("//")) return true;
+        }
+        return false;
+    }
+
+    /** 把 m3u8 里的路径补成绝对地址：/x 补域名，x 补目录，//host 补协议 */
+    String absolutize(String p, String refUrl) {
+        try {
+            if (p.startsWith("http://") || p.startsWith("https://")) return p;
+            java.net.URL u = new java.net.URL(refUrl);
+            String port = u.getPort() > 0 ? (":" + u.getPort()) : "";
+            String origin = u.getProtocol() + "://" + u.getHost() + port;
+            if (p.startsWith("//")) return u.getProtocol() + ":" + p;
+            if (p.startsWith("/")) return origin + p;
+            return refUrl.substring(0, refUrl.lastIndexOf('/') + 1) + p;
+        } catch (Exception e) {
+            return p;
+        }
+    }
+
+    /** m3u8 里第一条非注释行（master playlist 的子列表地址） */
+    String firstUriLine(String body) {
+        for (String line : body.split("\n")) {
+            String t = line.trim();
+            if (t.length() > 0 && !t.startsWith("#")) return t;
+        }
+        return null;
+    }
+
+    /** 取文本（限大小，防止把整个电影当文本拉下来） */
+    String httpText(String url, int max) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        try {
+            c.setConnectTimeout(5000);
+            c.setReadTimeout(8000);
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 8.1) AppleWebKit/537.36");
+            int code = c.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+            InputStream is = c.getInputStream();
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n, total = 0;
+            while ((n = is.read(buf)) > 0) {
+                bo.write(buf, 0, n);
+                total += n;
+                if (total > max) break;
+            }
+            is.close();
+            return new String(bo.toByteArray(), "UTF-8");
+        } finally {
+            try { c.disconnect(); } catch (Exception ignored) {}
+        }
     }
 
     /** 直播播放中的控制词 */
@@ -1252,6 +1483,144 @@ public class AssistantService extends Service {
 
     void trimHistory() {
         while (chatHistory.length() > 12) chatHistory.remove(0);
+    }
+
+    /**
+     * 单轮、独立 system 的 LLM 调用，不掺聊天历史。
+     *
+     * 片名抽取、候选挑片这类任务要的是稳定输出，混进闲聊上下文会跟着跑偏，
+     * 所以单独开一条不带 history 的通道。
+     */
+    String askLLMOnce(String sys, String user, int maxTokens) throws Exception {
+        String url = cfg("llm_url", "http://192.168.2.221:3065/v1/chat/completions");
+        String key = cfg("llm_key", "");
+        String model = cfg("llm_model", "deepseek-v4.1-flash");
+        JSONObject body = new JSONObject();
+        body.put("model", model);
+        JSONArray msgs = new JSONArray();
+        msgs.put(new JSONObject().put("role", "system").put("content", sys));
+        msgs.put(new JSONObject().put("role", "user").put("content", user));
+        body.put("messages", msgs);
+        body.put("max_tokens", maxTokens);
+        body.put("temperature", 0.1);
+        body.put("enable_thinking", false);
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setRequestMethod("POST");
+        c.setConnectTimeout(4000); c.setReadTimeout(12000);
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json");
+        if (key.length() > 0) c.setRequestProperty("Authorization", "Bearer " + key);
+        OutputStream os = c.getOutputStream();
+        os.write(body.toString().getBytes(StandardCharsets.UTF_8)); os.close();
+        InputStream is = c.getInputStream();
+        String resp = readAll(is); is.close();
+        JSONObject j = new JSONObject(resp);
+        String out = j.getJSONArray("choices").getJSONObject(0).getJSONObject("message").optString("content", "");
+        return out == null ? "" : out.trim();
+    }
+
+    /**
+     * 让大模型从整句话里抽片名。
+     *
+     * 规则切词在这类口语上一定漏：说「我想看战狼这部电影」，删掉「电影」会剩
+     * 「战狼这部」，拿它去搜，采集接口会返回一堆不相干的新剧（实测第一条是
+     * 《第五名发家》）。所以片名交给模型，抽不出来再退回规则结果。
+     */
+    String llmExtractTitle(String text) {
+        // 模型平时一两秒，偶尔会拖到七八秒。点播已经够慢了（搜索要十来秒），
+        // 这里设个上限，超时就退回规则切词，别让用户干等。
+        try {
+            final String t = text;
+            java.util.concurrent.FutureTask<String> task =
+                    new java.util.concurrent.FutureTask<String>(
+                            new java.util.concurrent.Callable<String>() {
+                                public String call() { return llmExtractTitleBlocking(t); }
+                            });
+            llmExec.execute(task);
+            try {
+                return task.get(6, TimeUnit.SECONDS);
+            } catch (java.util.concurrent.TimeoutException te) {
+                task.cancel(true);
+                Log.w(TAG, "llm title timeout, fallback to rule");
+                return "";
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "llm title failed", e);
+            return "";
+        }
+    }
+
+    static final java.util.concurrent.ExecutorService llmExec =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    String llmExtractTitleBlocking(String text) {
+        try {
+            String sys = "你是影视点播的片名抽取器：从用户的一句话里取出他想看的那部片子或剧的名字。"
+                    + "规则：只输出片名本身；不要书名号、引号、句末标点；"
+                    + "不要「这部电影」「那部片」这类指代后缀；不要解释、不要加字。"
+                    + "如果话里没有具体片名（例如只说「我想看电影」），输出空。";
+            String r = askLLMOnce(sys, text, 24);
+            if (r == null) return "";
+            int nl = r.indexOf('\n');
+            if (nl > 0) r = r.substring(0, nl);
+            r = r.replace("《", "").replace("》", "").replace("\"", "")
+                 .replace("“", "").replace("”", "").replace("「", "").replace("」", "")
+                 .replace("这部电影", "").replace("那部电影", "")
+                 .replace("这部片", "").replace("那部片", "").trim();
+            r = r.replaceAll("^(片名|名字|电影名)[是为：:]+", "").trim();
+            r = r.replaceAll("[。！？，、；：\\.!?,]+$", "").trim();
+            // 模型有时不返回空串，而是写个「（空）」「无」「null」交差
+            if (r.matches("^[（(【\\[]?\\s*(空|无|没有|暂无|null|none|n/a)\\s*[）)】\\]]?\\.?$")
+                    || r.equalsIgnoreCase("null") || r.equalsIgnoreCase("none")) {
+                Log.i(TAG, "llm title empty (model wrote placeholder: " + r + ")");
+                return "";
+            }
+            if (r.length() == 0 || r.length() > 20) { Log.i(TAG, "llm title empty (no title in speech)"); return ""; }
+            if (r.contains("没有") || r.contains("无法") || r.contains("抱歉") || r.contains("不知")) return "";
+            Log.i(TAG, "llm title: " + r);
+            return r;
+        } catch (Exception e) {
+            Log.w(TAG, "llm title failed", e);
+            return "";
+        }
+    }
+
+    /**
+     * 让大模型从候选里挑出真正对得上的那一条。
+     *
+     * 搜索「战狼」会同时回来《战狼2》《战狼之父亲归来》《战狼犬》《战狼传说》，
+     * 光按字面长度排容易排错，交给模型判断用户到底要哪部。
+     *
+     * @return 0 起的候选下标；-1 表示模型认为一条都不对；-2 表示调用失败
+     */
+    int llmPickItem(String title, List<MovieClient.Item> items) {
+        if (items == null || items.isEmpty()) return -1;
+        if (items.size() == 1) return 0;
+        try {
+            int n = Math.min(items.size(), 10);
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < n; i++) {
+                MovieClient.Item it = items.get(i);
+                sb.append(i + 1).append(". ").append(it.label());
+                if (it.epCount > 1) sb.append("（连续剧，").append(it.epCount).append("集）");
+                sb.append("\n");
+            }
+            String sys = "你是影视点播的选片器。用户想看一部片子，下面是多个片源搜到的候选。"
+                    + "选出与用户想看的那一部完全对应的一条：同名续集、番外、名字里只带片名的其它作品都不算。"
+                    + "只输出候选前面的序号数字，不要输出任何其它字符。如果全都对不上，输出 0。";
+            String u = "用户想看：" + title + "\n候选：\n" + sb;
+            String r = askLLMOnce(sys, u, 8);
+            int idx = -1;
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\d+")
+                    .matcher(r == null ? "" : r);
+            if (m.find()) idx = Integer.parseInt(m.group());
+            Log.i(TAG, "llm pick: [" + r + "] -> " + idx);
+            if (idx <= 0 || idx > n) return -1;
+            return idx - 1;
+        } catch (Exception e) {
+            Log.w(TAG, "llm pick failed", e);
+            return -2;
+        }
     }
 
     void speak(String text) throws Exception {

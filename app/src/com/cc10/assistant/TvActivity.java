@@ -338,6 +338,28 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
         }});
     }
 
+    /**
+     * 直接交给 nPlayer 播，不经过我们的界面。
+     *
+     * 有些采集站的分片地址不规范（省略域名的绝对路径），内置 MediaPlayer 打开后
+     * 会一直卡着不给结果，实测要等 110 秒才报错，用户体验就是「点了没反应」。
+     * 这类地址我们已经在服务端改写过，直接给 nPlayer 反而是秒开。
+     */
+    public static void openExternal(Context c, final String url) {
+        Log.i(TAG, "open external player: " + url);
+        // nPlayer 只认 STREAM_MUSIC，这条流平时被压 0 封精灵，得续个窗口给它
+        AssistantService.musicUnlockUntil = System.currentTimeMillis() + 3 * 60 * 60 * 1000L;
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(android.net.Uri.parse(url), "application/x-mpegURL");
+            i.setClassName("com.newin.nplayer.pro", "com.newin.nplayer.activities.BridgeActivity");
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            c.startActivity(i);
+        } catch (Exception e) {
+            Log.e(TAG, "openExternal", e);
+        }
+    }
+
     void releasePlayer() {
         prepared = false;
         if (mp != null) {

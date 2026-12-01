@@ -1,22 +1,20 @@
 {
-  "_说明": "影视采集接口配置。remote_list 每次搜索时拉取远程源清单（带本地缓存），allow 是实测能通的源名白名单（当前网络出口为境外，78 个源里只有十几个可用），max_sources 控制并发查询数量。",
+  "_说明": "影视采集接口配置。remote_list 是远程源清单（带本地缓存）；allow 是 pick_sources.py 实测打分排出的优质源，按此顺序优先查询；max_sources 控制并发查询数量，= allow 长度即全部查。打分方法：python pick_sources.py（5 个关键词跑全量，按成功率50%/精确率30%/速度20%加权）。",
   "remote_list": "https://raw.githubusercontent.com/rapier15sapper/ew/refs/heads/main/test.json",
   "allow": [
-    "最大资源",
     "魔都资源",
-    "360资源",
-    "如意资源",
-    "iKun资源",
-    "鲸鱼资源",
-    "魔都影视",
-    "最大点播",
+    "非凡资源",
+    "海豚资源",
+    "无尽资源",
     "金鹰点播",
-    "魔都动漫",
-    "155",
-    "森林资源",
-    "鲨鱼资源"
+    "红牛资源3",
+    "U酷资源88",
+    "360资源",
+    "百度云资源",
+    "最大资源",
+    "森林资源"
   ],
-  "max_sources": 13,
-  "demo": true,
+  "max_sources": 11,
+  "demo": false,
   "sources": []
 }
