@@ -34,6 +34,7 @@ pythonw movie_service.py
 """
 import base64
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -436,14 +437,182 @@ def _q_seg(host, url):
     return host + "/qc.seg?u=" + _b64(url)
 
 
+# ---------------------------------------------------------------- 分片缓存
+#
+# 夸克非会员的分片是 ~600KB 一片、下要 5~6 秒，而一片能播 10 秒 —— 只有 1.5
+# 倍余量，网络稍抖就断。所以把分片落盘，并顺着播放位置往后预取几片，播放器
+# 来取时基本是磁盘直出。等价于让 nPlayer 有缓存，但它自己不做 HLS 的缓存。
+
+QC_DIR = os.path.join(HERE, "qc_cache")
+QC_MAX = 1500 * 1024 * 1024          # 一部 480p 约 600MB，留两部余量
+
+_qc_order = {}       # fid -> [分片 url]
+_qc_pos = {}         # fid -> {url: 序号}
+_qc_busy = set()     # 正在预取的 fid，避免同一部片起一堆线程
+_qc_lock = threading.Lock()
+_qc_wrote = 0
+
+
+def _qc_path(url):
+    # 只取路径做 key，auth_key 换了也能命中
+    h = hashlib.sha1(url.split("?")[0].encode("utf-8")).hexdigest()[:20]
+    return os.path.join(QC_DIR, h + ".ts")
+
+
+def _qc_register(fid, segs):
+    with _qc_lock:
+        _qc_order[fid] = list(segs)
+        _qc_pos[fid] = {u: i for i, u in enumerate(segs)}
+    _qc_warm(fid, 0, 3)
+
+
+def _qc_read(url):
+    try:
+        p = _qc_path(url)
+        if os.path.getsize(p) > 2048:
+            with open(p, "rb") as f:
+                return f.read()
+    except OSError:
+        pass
+    return None
+
+
+def _qc_write(url, body):
+    global _qc_wrote
+    try:
+        os.makedirs(QC_DIR, exist_ok=True)
+        p = _qc_path(url)
+        tmp = p + ".part"
+        with open(tmp, "wb") as f:
+            f.write(body)
+        os.replace(tmp, p)
+        with _qc_lock:
+            _qc_wrote += 1
+            need = (_qc_wrote % 25) == 0
+        if need:
+            _qc_trim()
+    except OSError:
+        pass
+
+
+def _qc_trim():
+    """超上限就按 mtime 删最旧的，删到 80% 为止。"""
+    try:
+        items, total = [], 0
+        for fn in os.listdir(QC_DIR):
+            p = os.path.join(QC_DIR, fn)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            items.append((st.st_mtime, st.st_size, p))
+            total += st.st_size
+        if total <= QC_MAX:
+            return
+        items.sort()
+        for _, sz, p in items:
+            if total <= QC_MAX * 0.8:
+                break
+            try:
+                os.remove(p)
+                total -= sz
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _qc_get(url, timeout=30):
+    """先磁盘，没有再找夸克。返回 (bytes, content-type, 是否命中缓存)。"""
+    data = _qc_read(url)
+    if data is not None:
+        return data, "video/mp2t", True
+    st, hdrs, body = quark_source.fetch(url, timeout=timeout, cap=64 * 1024 * 1024)
+    if st not in (200, 206) or not body:
+        raise quark_source.QuarkError("分片 HTTP %s" % st)
+    _qc_write(url, body)
+    ct = hdrs.get("Content-Type") or hdrs.get("content-type") or "video/mp2t"
+    return body, ct, False
+
+
+def _qc_warm(fid, start, n=4):
+    """顺着播放位置往后预取 n 片；同一部片同时只跑一条线程。"""
+    urls = _qc_order.get(fid) or []
+    if not urls:
+        return
+    with _qc_lock:
+        if fid in _qc_busy:
+            return
+        _qc_busy.add(fid)
+    chunk = urls[start:start + n]
+
+    def run():
+        try:
+            for u in chunk:
+                if _qc_read(u) is None:
+                    try:
+                        _qc_get(u)
+                    except Exception:
+                        break
+        finally:
+            with _qc_lock:
+                _qc_busy.discard(fid)
+
+    threading.Thread(target=run, daemon=True, name="qc-warm").start()
+
+
+def _qc_touch(url):
+    """播放器取到某一篇，就接着往后预取。"""
+    with _qc_lock:
+        fid, idx = None, None
+        for f, pos in _qc_pos.items():
+            i = pos.get(url)
+            if i is not None:
+                fid, idx = f, i
+                break
+    if fid is not None:
+        _qc_warm(fid, idx + 1, 4)
+
+
 def quark_playlist(host, fid):
-    """取夸克播放列表并改写成走本机代理的版本。"""
+    """取夸克播放列表并改写成走本机代理的版本。
+
+    顺手修一个坑：夸克转码流的 #EXTINF 全部写成 2.000，实际每片约 10 秒
+    （998 片 × 600KB ≈ 2h45m）。播放器按 2 秒去排片，就会一直「来不及」，
+    表现就是一卡一卡。这里按真实总时长重算每片时长。
+    """
     v, txt = quark_source.playlist(fid)
     if "#EXTM3U" not in txt:
         return None
     base = v["url"][:v["url"].rfind("/") + 1]
-    out = []
-    for line in txt.splitlines():
+    lines = txt.splitlines()
+
+    # 每片真实时长 = 总时长 / 片数；原 EXTINF 之和差太多才改
+    n = sum(1 for l in lines if l.strip() and not l.strip().startswith("#"))
+    total = 0.0
+    for l in lines:
+        if l.strip().startswith("#EXTINF:"):
+            try:
+                total += float(l.strip()[8:].split(",")[0])
+            except Exception:
+                pass
+    real = (float(v.get("dur") or 0) / n) if n else 0
+    if real > 0 and abs(total - (v.get("dur") or 0)) > max(30, (v.get("dur") or 0) * 0.15):
+        fixed = []
+        for l in lines:
+            t = l.strip()
+            if t.startswith("#EXTINF:"):
+                tail = t.split(",", 1)[1] if "," in t else ""
+                fixed.append("#EXTINF:%.3f,%s" % (real, tail))
+            elif t.startswith("#EXT-X-TARGETDURATION:"):
+                fixed.append("#EXT-X-TARGETDURATION:%d" % (int(real + 0.999),))
+            else:
+                fixed.append(l)
+        lines = fixed
+        print("[quark] %s EXTINF 2.000 -> %.2f（%d 片 / %ds）" % (fid[:8], real, n, v.get("dur") or 0))
+
+    segs, out = [], []
+    for line in lines:
         t = line.strip()
         if not t:
             out.append("")
@@ -454,7 +623,11 @@ def quark_playlist(host, fid):
                            lambda m: 'URI="%s"' % _q_seg(host, _absolutize(m.group(1), base)), t)
             out.append(t)
             continue
-        out.append(_q_seg(host, _absolutize(t, base)))
+        u = _absolutize(t, base)
+        segs.append(u)
+        out.append(_q_seg(host, u))
+
+    _qc_register(fid, segs)
     return "\n".join(out) + "\n"
 
 
@@ -471,6 +644,12 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
 
     def do_GET(self):
         try:
@@ -588,19 +767,34 @@ class H(BaseHTTPRequestHandler):
                     return
                 rng = self.headers.get("Range") or ""
                 try:
-                    st, hdrs, body = quark_source.fetch(target, rng=rng, timeout=25,
-                                                        cap=32 * 1024 * 1024)
+                    if rng:
+                        # 拖动进度条会带 Range：整片缓存没意义，直接透传
+                        st, hdrs, body = quark_source.fetch(
+                            target, rng=rng, timeout=30, cap=64 * 1024 * 1024)
+                        ct = (hdrs.get("Content-Type") or hdrs.get("content-type")
+                              or "video/mp2t")
+                        cr = hdrs.get("Content-Range") or hdrs.get("content-range")
+                        self.send_response(206 if cr else (st if st in (200, 206) else 200))
+                        self.send_header("Content-Type", ct)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Accept-Ranges", "bytes")
+                        if cr:
+                            self.send_header("Content-Range", cr)
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    body, ct, hit = _qc_get(target)
                 except Exception as e:
                     self.send_response(502)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                self.send_response(st if st in (200, 206) else 200)
-                self.send_header("Content-Type", hdrs.get("Content-Type") or "video/mp2t")
+                _qc_touch(target)
+                self.send_response(200)
+                self.send_header("Content-Type", ct)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Accept-Ranges", "bytes")
-                if hdrs.get("Content-Range"):
-                    self.send_header("Content-Range", hdrs["Content-Range"])
+                self.send_header("X-QC-Cache", "hit" if hit else "miss")
                 self.end_headers()
                 self.wfile.write(body)
                 return

@@ -33,10 +33,13 @@ search(title, host=...) -> 与 movie_service 的 /search 同构的条目列表�
 cookie 放 server/quark_cookie.txt（或环境变量 QUARK_COOKIE），不要提交进仓库。
 """
 
+import http.client
 import json
 import os
 import random
 import re
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -51,6 +54,41 @@ TOKEN_ENV = "LOVEBITS_TOKEN"
 API = "https://drive-pc.quark.cn/1/clouddrive"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+
+# 网盘放行必须直连：服务常常是被带 HTTP(S)_PROXY 的终端拉起来的，那个代理
+# 一旦换端口/退出，所有分片请求就 10061 连接被拒，播放一卡一卡（实测踩过）。
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+# 夸克一个分片 600KB 左右、要下 5~6 秒，每片重新 TLS 握手太亏，按线程复用一个连接。
+_TLS = ssl.create_default_context()
+_TL = threading.local()
+
+
+def _conn_for(u, timeout):
+    pool = getattr(_TL, "pool", None)
+    if pool is None:
+        pool = _TL.pool = {}
+    key = (u.scheme, u.hostname, u.port)
+    c = pool.get(key)
+    if c is None:
+        if u.scheme == "https":
+            c = http.client.HTTPSConnection(u.hostname, u.port or 443,
+                                            timeout=timeout, context=_TLS)
+        else:
+            c = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+        pool[key] = c
+    return c, key
+
+
+def _drop(key):
+    pool = getattr(_TL, "pool", None) or {}
+    c = pool.pop(key, None)
+    try:
+        if c:
+            c.close()
+    except Exception:
+        pass
+
 
 QUARK_RE = re.compile(r"pan\.quark\.cn/s/([0-9a-zA-Z]{6,})")
 PWD_RES = (
@@ -112,7 +150,7 @@ def _post(url, form, timeout=12):
         "Accept": "application/json, text/plain, */*",
         "Referer": SITE + "/",
     })
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _DIRECT.open(req, timeout=timeout) as r:
         return r.read().decode("utf-8", "replace")
 
 
@@ -258,7 +296,7 @@ def _api(path, params, body=None, tries=2):
         req = urllib.request.Request(url, data=data, headers=headers,
                                      method="POST" if body is not None else "GET")
         try:
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with _DIRECT.open(req, timeout=15) as r:
                 j = json.loads(r.read().decode("utf-8", "replace"))
             if j.get("status") in (200, "200", None):
                 return j
@@ -444,17 +482,36 @@ def fetch(url, rng="", timeout=20, cap=16 * 1024 * 1024):
     """
     带 cookie 拉一个地址。m3u8 和分片都认这个 cookie，缺了就是 412。
 
+    走直连 + 长连接复用（见 _DIRECT / _conn_for）：夸克分片一个 600KB、
+    要下 5 秒左右，握手那 0.3 秒能省则省；失败了丢掉连接重连一次。
+
     @return (status, headers, bytes)
     """
-    h = {"User-Agent": UA, "Referer": "https://pan.quark.cn/"}
+    h = {"User-Agent": UA, "Referer": "https://pan.quark.cn/", "Accept": "*/*"}
     ck = cookie()
     if ck:
         h["Cookie"] = ck
     if rng:
         h["Range"] = rng
-    req = urllib.request.Request(url, headers=h)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.status, dict(r.headers), r.read(cap)
+    u = urllib.parse.urlparse(url)
+    path = (u.path or "/") + (("?" + u.query) if u.query else "")
+    last = None
+    for i in range(2):
+        c, key = _conn_for(u, timeout)
+        try:
+            c.request("GET", path, headers=h)
+            r = c.getresponse()
+            body = r.read(cap)
+            hdrs = dict(r.getheaders())
+            if r.will_close:
+                _drop(key)
+            return r.status, hdrs, body
+        except Exception as e:      # 连接被对端关了、超时 -> 重连再试一次
+            last = e
+            _drop(key)
+            if i:
+                raise
+    raise QuarkError(str(last))
 
 
 def playlist(fid):
