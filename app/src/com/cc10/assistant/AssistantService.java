@@ -1249,27 +1249,30 @@ public class AssistantService extends Service {
         java.util.LinkedHashSet<String> cands = new java.util.LinkedHashSet<String>();
         for (String pid : pids.split("\\s+")) {
             if (pid.length() == 0) continue;
-            // 导出偶尔会吐 0 字节（还没写完就先返回了），重试一次再认，别为这个抖
-            // 动就退回点屏幕
-            for (int attempt = 0; attempt < 2; attempt++) {
-                String out = sh("rm -f " + f + "; am dumpheap " + pid + " " + f
-                        + " >/dev/null 2>&1; "
-                        + "grep -a -oE 'http://[0-9.]+:[0-9]+/[0-9a-f]{32,64}' " + f
-                        + " 2>/dev/null | sort -u; rm -f " + f);
-                if (out.trim().length() == 0) {
-                    Log.i(TAG, "hg heap: empty dump pid=" + pid + " attempt=" + attempt);
-                    nap(800);
-                    continue;
-                }
-                for (String line : out.split("\n")) {
-                    line = line.trim();
-                    if (line.endsWith("/")) continue;
-                    // 堆里可能同时留着上一轮的旧地址，token 是 24 字节 → 48 位十六进制
-                    String tk = line.substring(line.lastIndexOf('/') + 1);
-                    if (tk.length() < 32) continue;
-                    cands.add(line);
-                }
-                break;
+            // 这里最容易踩的坑：am dumpheap 是异步的，下发请求就返回，真正写盘
+            // 要好几秒（播放中 30MB 那个堆实测 4~6 秒）。以前的写法是「dump 完
+            // 立刻 grep」，读到的永远是刚创建的 0 字节文件，于是判定「堆里没有
+            // 地址」，每次都白等二十多秒退回去点扫码——用户在电视前看到的就是
+            // 莫名其妙卡半天。现在改成等文件大小不再变化再读。
+            if (!hgDumpAndWait(pid, f)) {
+                Log.i(TAG, "hg heap: dump not ready pid=" + pid);
+                sh("rm -f " + f);
+                continue;
+            }
+            String out = sh("grep -a -oE 'http://[0-9.]+:[0-9]+/[0-9a-f]{32,64}' " + f
+                    + " 2>/dev/null | sort -u");
+            sh("rm -f " + f);
+            if (out.trim().length() == 0) {
+                Log.i(TAG, "hg heap: no url in dump pid=" + pid);
+                continue;
+            }
+            for (String line : out.split("\n")) {
+                line = line.trim();
+                if (line.endsWith("/")) continue;
+                // 堆里可能同时留着上一轮的旧地址，token 是 24 字节 → 48 位十六进制
+                String tk = line.substring(line.lastIndexOf('/') + 1);
+                if (tk.length() < 32) continue;
+                cands.add(line);
             }
         }
         for (String c : cands) {
@@ -1280,6 +1283,38 @@ public class AssistantService extends Service {
         }
         Log.w(TAG, "hg heap: no live url among " + cands.size());
         return "";
+    }
+
+    /**
+     * 下发一次堆导出，并等它真正写完。
+     *
+     * am dumpheap 只是「请你导一下」，立刻返回；写盘由目标进程的 ART 异步完成。
+     * 判断写完的办法很简单：每秒看一次文件大小，连续两次一样且不为 0 就算齐了。
+     * 红果播放中约 30MB，四到六秒能出齐，最多等 10 秒。
+     */
+    boolean hgDumpAndWait(String pid, String f) {
+        sh("rm -f " + f);
+        sh("am dumpheap " + pid + " " + f + " >/dev/null 2>&1");
+        long last = -1;
+        for (int i = 0; i < 10; i++) {
+            nap(1000);
+            long sz = hgFileSize(f);
+            if (sz > 1024 && sz == last) {
+                Log.i(TAG, "hg dump ready after " + (i + 1) + "s: " + sz + " bytes");
+                return true;
+            }
+            last = sz;
+        }
+        long sz = hgFileSize(f);
+        if (sz > 1024) return true;
+        return false;
+    }
+
+    long hgFileSize(String f) {
+        try {
+            String s = sh("stat -c %s " + f + " 2>/dev/null").trim();
+            return s.length() == 0 ? 0 : Long.parseLong(s);
+        } catch (Exception e) { return 0; }
     }
 
     /**
@@ -1536,18 +1571,35 @@ public class AssistantService extends Service {
         // 一、先试缓存里的地址（一个请求的事，App 在后台也能用）。
         String base = hgProbe();
 
-        // 二、地址失效了（红果切前后台就会换 token）就读它的进程内存拿新的，
-        // 照样不碰屏幕、不看当前是哪个页面。
-        if (base.length() == 0) base = hgUrlFromHeap();
-        if (base.length() > 0) { hgBaseCache = base; hgPrefSet("hg_base", base); }
+        // 进程压根不在，说明它是被杀掉重起的：遥控服务这时还没起，堆里不可能有
+        // 地址。实测这种情况下连读两次都要白等 8 秒（导出的 16MB 堆里一个 url 都
+        // 没有），而点扫码后 4 秒弹窗就出来了。所以直接跳到点扫码那一档。
+        boolean fresh = sh("pidof " + HG_PKG).trim().length() == 0;
 
-        // 三、连进程都没起（或堆里翻不到）才动界面：先拉起 App，最后兜底点一次扫码。
-        if (base.length() == 0) {
+        // 二、读堆只在它留在前台时才有意义。源码里 PhoneConsole.stop() 在切后台时
+        // 就把遥控服务关了，url 那时已经不在堆里——实测后台状态下导出的 16MB 堆里
+        // 一个地址都搜不到，白等 6 秒。所以先判断在不在前台，不在就先拉起来再读。
+        boolean fg = hgForeground();
+        if (base.length() == 0 && fg && !fresh) base = hgUrlFromHeap();
+
+        // 三、不在前台 / 读不到：拉起来再读一次（这时服务会重建，新地址进堆）。
+        if (base.length() == 0 && !fresh) {
             if (!hgForeground()) {
                 Log.i(TAG, "hg: bring to front");
                 sh("am start -n " + HG_PKG + "/.MainActivity; sleep 4");
             }
-            base = hgBase(sw, shh);
+            base = hgUrlFromHeap();
+        }
+        if (base.length() > 0) { hgBaseCache = base; hgPrefSet("hg_base", base); }
+
+        // 四、进程全新（遥控服务压根没起）才点一次「扫码」。这里直接调 hgControlUrl，
+        // 不走 hgBase——否则它会再读一遍堆，又白等 5 秒。
+        if (base.length() == 0) {
+            if (!hgForeground()) {
+                sh("am start -n " + HG_PKG + "/.MainActivity; sleep 4");
+            }
+            base = hgControlUrl(sw, shh);
+            if (base.length() > 0) { hgBaseCache = base; hgPrefSet("hg_base", base); }
         }
         if (base.length() == 0) { Log.w(TAG, "hg: no control url"); return false; }
         Log.i(TAG, "hg control: " + base);
