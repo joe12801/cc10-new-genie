@@ -28,6 +28,10 @@ public class AssistantService extends Service {
     volatile boolean wakeAcked = false;
     volatile long wakeAckTime = 0;
     static final long WAKE_ACK_TIMEOUT_MS = 15000L;
+    /** 「再见」之后的静默截止时间戳；0 表示没在静默 */
+    volatile long sleepUntil = 0;
+    /** 静默期内最近一次唤醒的时间，用于「连喊两声」快速恢复 */
+    volatile long sleepWakeAt = 0;
     volatile boolean audioApplied = false;
     volatile long cfgMtime = -1;
 
@@ -428,7 +432,19 @@ public class AssistantService extends Service {
                             // clean 非空说明已在说话，此时插话会盖住用户声音
                             if (isWakeOnly(line)) {
                                 long now = System.currentTimeMillis();
-                                if (!wakeAcked || now - wakeAckTime > WAKE_ACK_TIMEOUT_MS) {
+                                if (sleeping()) {
+                                    // 静默期：一句都不出声。连喊两声（8 秒内）才把它叫醒，
+                                    // 这样半夜的误唤醒不会突然冒出一句「我在」。
+                                    if (sleepWakeAt > 0 && now - sleepWakeAt <= 8000) {
+                                        sleepUntil = 0;
+                                        sleepWakeAt = 0;
+                                        Log.i(TAG, "sleep: wake x2 -> resume");
+                                        playWake();
+                                    } else {
+                                        sleepWakeAt = now;
+                                        Log.i(TAG, "sleep: wake ignored (1st)");
+                                    }
+                                } else if (!wakeAcked || now - wakeAckTime > WAKE_ACK_TIMEOUT_MS) {
                                     wakeAcked = true;
                                     wakeAckTime = now;
                                     Log.i(TAG, "wake -> play ack");
@@ -477,6 +493,21 @@ public class AssistantService extends Service {
             try {
                 reloadConfigIfChanged();
                 Log.i(TAG, "query: " + text);
+                if (sleeping()) {
+                    // 告别后的静默期：听见了也不接，一个字都不回。
+                    // 留一个语音出口，免得静默期想用它却叫不动。
+                    if (text.contains("醒醒") || text.contains("起来") || text.contains("别睡了")
+                            || text.contains("取消") || text.contains("恢复")) {
+                        sleepUntil = 0;
+                        sleepWakeAt = 0;
+                        Log.i(TAG, "sleep: resume by voice -> " + text);
+                        say("我在。");
+                    } else {
+                        Log.i(TAG, "sleep: ignore -> " + text);
+                    }
+                    return;
+                }
+                if (isGoodbye(text)) { awaitingOfficial = false; doGoodbye(); return; }
                 if (text.contains("换个话题") || text.contains("重新开始") || text.contains("清除记忆") || text.contains("忘记之前")) {
                     awaitingOfficial = false;
                     chatHistory = new JSONArray();
@@ -721,6 +752,41 @@ public class AssistantService extends Service {
         else if (t.contains("继续")) { music.resume(); say("继续播放。"); }
         else if (t.contains("暂停")) { music.pause(); say("已暂停。"); }
         else { music.stop(); say("已停止。"); }
+    }
+
+    // ---------------- 告别 / 静默 ----------------
+
+    boolean sleeping() { return sleepUntil > System.currentTimeMillis(); }
+
+    /**
+     * 「再见」= 收工。说的是让我们闭嘴，而不是聊一句再见。
+     * 注意别把点歌命中（「播放再见」「唱一首晚安」）当成告辞。
+     */
+    boolean isGoodbye(String t) {
+        if (t == null) return false;
+        if (t.length() > 12) return false;
+        if (t.contains("吗") || t.contains("怎么") || t.contains("为什么")) return false;
+        if (t.contains("播放") || t.contains("唱") || t.contains("歌") || t.contains("听")) return false;
+        return t.contains("再见") || t.contains("拜拜") || t.contains("退下") || t.contains("晚安")
+                || t.contains("歇着") || t.contains("关闭监听") || t.contains("别听了") || t.contains("睡觉吧");
+    }
+
+    void doGoodbye() {
+        try { music.stop(); } catch (Exception ignored) {}
+        try { if (live != null) live.stop(); } catch (Exception ignored) {}
+        try {
+            final TvActivity tv = TvActivity.instance;
+            if (tv != null) tv.runOnUiThread(new Runnable() { public void run() {
+                try { tv.finish(); } catch (Exception ignored) {}
+            }});
+        } catch (Exception ignored) {}
+        int min = 30;
+        try { min = Integer.parseInt(cfg("goodbye_minutes", "30")); } catch (Exception ignored) {}
+        if (min < 1) min = 1;
+        sleepUntil = System.currentTimeMillis() + min * 60000L;
+        sleepWakeAt = 0;
+        Log.i(TAG, "goodbye -> sleep " + min + " min");
+        say("好的，我先退下了。要叫我的话，连喊两声我的名字。");
     }
 
     // ---------------- 音量 ----------------
