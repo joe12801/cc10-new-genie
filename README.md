@@ -39,6 +39,25 @@ App 内 `startMuteLoop()` 每 **120ms** 重置 genie 组为 0（genie 每次播�
 > 因此把 genie 组压到 0 不会触发「设备禁止唤醒」。之前误判为必须留 1，是当年用了 `setStreamMute()` 造成的。
 > 若某天唤醒异常，把 `config.json` 的 `genie_volume` 改成 1 即可回滚，无需重新打包。
 
+### 音量怎么调（实体键为什么没用）
+
+硬件音量键在**后台播放**时改的是 `STREAM_MUSIC`，而这条流被我们压成 0 用来封精灵，所以按实体键等于没反应
+（Service 拿不到按键事件，`setVolumeControlStream` 只对 Activity 有效）。**电视全屏播放时例外** ——
+`TvActivity` 里设了 `setVolumeControlStream(STREAM_ALARM)`，那时实体键是好的。
+
+所以音量统一走语音，改的是我们自己的 `STREAM_ALARM`：
+
+| 说法 | 效果 |
+|---|---|
+| 声音小一点 / 小声点 / 太吵了 | 减 10 |
+| 声音大一点 / 大点声 | 加 10 |
+| 声音小很多 / 太大 | 减 20 |
+| 音量调到 60 / 音量 60 | 直接设，范围 3~100 |
+| 音量最大 / 音量最小 | 100 / 3 |
+
+调完播报「音量 N」，并写回 `config.json` 的 `alarm_volume`（同时写一份 `files/alarm_vol.txt`，
+防止 config.json 被 root 改属主后应用写不进去）。配置里的 `alarm_volume` 也当作开机默认值。
+
 ## 目录
 
 ```

@@ -94,6 +94,15 @@ public class AssistantService extends Service {
      */
     static int SILENT_VOL = 0;
 
+    /**
+     * 我们自己那组音频（回复 TTS / 音乐 / 电视）统一走 STREAM_ALARM，音量独立于精灵那组。
+     * 硬件音量键改的是 STREAM_MUSIC（后台播放时没有 Activity 抢占），而那条流被我们压成 0，
+     * 所以实体键对我们是无效的 —— 音量只能靠语音调，这里把值持久化到 config.json 的 alarm_volume。
+     */
+    static int alarmVol = 80;
+    static final int VOL_MIN = 3;
+    static final int VOL_MAX = 100;
+
     /** 这几条流必须保持非静音状态，否则精灵会判定设备静音 */
     static final int[] KEEP_UNMUTED = {
             AudioManager.STREAM_MUSIC,
@@ -127,7 +136,7 @@ public class AssistantService extends Service {
     void applyAudio() {
         clearMuteFlags();
         silenceStreams();
-        try { am.setStreamVolume(AudioManager.STREAM_ALARM, 80, 0); } catch (Exception ignored) {}
+        try { am.setStreamVolume(AudioManager.STREAM_ALARM, alarmVol, 0); } catch (Exception ignored) {}
     }
 
     /** 只在服务启动时设定一次闹钟音量，避免覆盖用户手动调节 */
@@ -169,6 +178,62 @@ public class AssistantService extends Service {
         // genie_volume：精灵那组音频流压到多少。0 = 彻底无声（实测不会打 Muted 标记，
         // 不会触发禁唤醒）；若某天唤醒失效，把它改成 1 即可回滚，无需重新打包。
         try { SILENT_VOL = Integer.parseInt(cfg.optString("genie_volume", "0")); } catch (Exception ignored) {}
+        // alarm_volume：我们自己那组音频（回复/音乐/电视）的音量，语音调完会写回这里。
+        // 优先读 config.json；读不到就退回独立小文件 —— config.json 常被 root/adb 改写，
+        // 属主一变应用就写不进去，音量这种"当场生效"的东西不能依赖它。
+        boolean got = false;
+        try {
+            String s = cfg.optString("alarm_volume", "");
+            if (s.length() > 0) { alarmVol = clampVol(Integer.parseInt(s)); got = true; }
+        } catch (Exception ignored) {}
+        if (!got) {
+            try {
+                File vf = new File(getFilesDir(), "alarm_vol.txt");
+                if (vf.exists()) {
+                    BufferedReader r = new BufferedReader(new FileReader(vf));
+                    String s = r.readLine(); r.close();
+                    if (s != null && s.trim().length() > 0) alarmVol = clampVol(Integer.parseInt(s.trim()));
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
+    int clampVol(int v) { return Math.max(VOL_MIN, Math.min(VOL_MAX, v)); }
+
+    /** 只改一个键并写回 config.json，其余配置原样保留；写不进去时退到独立文件 */
+    boolean saveCfg(String key, String val) {
+        try {
+            File f = new File(getFilesDir(), "config.json");
+            JSONObject o = new JSONObject();
+            if (f.exists()) {
+                BufferedReader r = new BufferedReader(new FileReader(f));
+                StringBuilder sb = new StringBuilder(); String l;
+                while ((l = r.readLine()) != null) sb.append(l);
+                r.close();
+                o = new JSONObject(sb.toString());
+            }
+            o.put(key, val);
+            FileOutputStream out = new FileOutputStream(f);
+            out.write(o.toString(2).getBytes(StandardCharsets.UTF_8));
+            out.close();
+            cfg = o;
+            cfgMtime = f.lastModified();
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "saveCfg failed, fallback to alarm_vol.txt: " + e.getMessage());
+            return saveVolFile(val);
+        }
+    }
+
+    /** config.json 是 root 属主时应用写不进去，音量退到自己的小文件 */
+    boolean saveVolFile(String val) {
+        try {
+            File vf = new File(getFilesDir(), "alarm_vol.txt");
+            FileOutputStream out = new FileOutputStream(vf);
+            out.write(val.getBytes(StandardCharsets.UTF_8));
+            out.close();
+            return true;
+        } catch (Exception e) { Log.e(TAG, "saveVolFile", e); return false; }
     }
 
     String cfg(String k, String def) { return cfg.optString(k, def); }
@@ -418,6 +483,7 @@ public class AssistantService extends Service {
                     speak("好的，我们重新开始。");
                     return;
                 }
+                if (isVolumeControl(text)) { awaitingOfficial = false; doVolumeControl(text); return; }
                 if (isControl(text)) { awaitingOfficial = false; doControl(text); return; }
                 if (isTvControl(text)) { awaitingOfficial = false; doTvControl(text); return; }
                 if (isTv(text)) { awaitingOfficial = false; handleTv(text); return; }
@@ -655,6 +721,69 @@ public class AssistantService extends Service {
         else if (t.contains("继续")) { music.resume(); say("继续播放。"); }
         else if (t.contains("暂停")) { music.pause(); say("已暂停。"); }
         else { music.stop(); say("已停止。"); }
+    }
+
+    // ---------------- 音量 ----------------
+
+    /**
+     * 音量指令独立于音乐状态判断：不管是放歌、看电视还是什么都不放，都应该能调。
+     * 因此不能塞进 isControl()（那里开头就 return !music.isActive()）。
+     */
+    boolean isVolumeControl(String t) {
+        if (t == null) return false;
+        if (t.length() > 14) return false;
+        // 疑问句不问音量（如「声音为什么会变小」）
+        if (t.contains("为什么") || t.contains("怎么") || t.contains("是不是")) return false;
+        // 点歌场景不拦（如「播放声音大一点的歌」）
+        if (t.contains("歌") || t.contains("播放") || t.contains("听歌")) return false;
+        if (t.contains("好听") || t.contains("声音好听")) return false;
+        if (t.contains("音量") || t.contains("分贝")) return true;
+        boolean sound = t.contains("声音") || t.contains("声") || t.contains("响度");
+        boolean dir = t.contains("大") || t.contains("小") || t.contains("高") || t.contains("低")
+                || t.contains("响") || t.contains("轻") || t.contains("减") || t.contains("加");
+        if (sound && dir) return true;
+        // 放歌/看电视时常见的省略说法：「大一点」「小点声」「小声点」
+        if (t.length() <= 4 && (t.contains("大") || t.contains("小"))) return true;
+        return t.contains("太吵") || t.contains("有点吵") || t.contains("吵死");
+    }
+
+    /** 从「音量调到60」「音量60%」里抠出数字，抠不到返回 -1 */
+    int parseVolNum(String t) {
+        String d = t.replaceAll("[^0-9]", " ").trim();
+        if (d.length() == 0) return -1;
+        String first = d.split("\\s+")[0];
+        if (first.length() > 3) return -1;
+        try {
+            int v = Integer.parseInt(first);
+            return (v >= 0 && v <= 100) ? v : -1;
+        } catch (Exception e) { return -1; }
+    }
+
+    void setAlarmVol(int v) {
+        v = clampVol(v);
+        if (v == alarmVol) { say("音量" + v); return; }
+        alarmVol = v;
+        try { am.setStreamVolume(AudioManager.STREAM_ALARM, v, 0); } catch (Exception e) { Log.e(TAG, "setVol", e); }
+        // 两处都写：config.json 给用户看，alarm_vol.txt 保证即使 config.json 写不进去也不丢
+        saveCfg("alarm_volume", String.valueOf(v));
+        saveVolFile(String.valueOf(v));
+        Log.i(TAG, "alarm volume -> " + v);
+        say("音量" + v);
+    }
+
+    void doVolumeControl(String t) {
+        int num = parseVolNum(t);
+        if (num >= 0) { setAlarmVol(num); return; }
+        if (t.contains("最大") || t.contains("最高") || t.contains("全开")) { setAlarmVol(VOL_MAX); return; }
+        if (t.contains("最小") || t.contains("最低")) { setAlarmVol(VOL_MIN); return; }
+        boolean down = t.contains("小") || t.contains("低") || t.contains("轻")
+                || t.contains("减") || t.contains("吵");
+        boolean up = t.contains("大") || t.contains("高") || t.contains("响") || t.contains("加");
+        // 「小一点」轻推一档，「小很多/太小了」跨两档，避免一句一档调半天
+        int step = (t.contains("很多") || t.contains("太多") || t.contains("太小") || t.contains("太大")) ? 20 : 10;
+        if (down && !up) setAlarmVol(alarmVol - step);
+        else if (up && !down) setAlarmVol(alarmVol + step);
+        else say("现在音量" + alarmVol);
     }
 
     /** speak() 会抛异常，控制类指令不因为一次 TTS 失败就中断流程 */
