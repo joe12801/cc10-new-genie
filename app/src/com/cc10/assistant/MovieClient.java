@@ -56,6 +56,94 @@ public class MovieClient {
         return query("/quark/search?wd=", wd, 60000);
     }
 
+    /** YouTube 片源的一条结果 */
+    public static class YtItem {
+        public String id = "";
+        public String title = "";
+        public int dur = 0;
+    }
+
+    /** 缓存准备结果 */
+    public static class YtPrep {
+        public boolean ok = false;
+        public boolean ready = false;
+        public String id = "";
+        public String title = "";
+        public String url = "";
+        public String msg = "";
+        public double pct = 0;
+    }
+
+    /**
+     * 在 YouTube 上搜一条。
+     *
+     * 电视上不用知道 mp3.994938.xyz 和它的 key —— 服务端 /yt/search 代查，
+     * 返回的播放地址也是本机代理（/yt.mp4），nPlayer 直接播就行。
+     */
+    public YtItem searchYoutube(String wd) {
+        if (base.length() == 0 || wd == null || wd.trim().length() == 0) return null;
+        HttpURLConnection c = null;
+        try {
+            URL u = new URL(base + "/yt/search?wd=" + URLEncoder.encode(wd.trim(), "UTF-8"));
+            c = (HttpURLConnection) u.openConnection();
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(30000);
+            c.setRequestProperty("User-Agent", "CC10/1.0");
+            InputStream is = c.getInputStream();
+            JSONObject j = new JSONObject(readAll(is));
+            is.close();
+            JSONArray arr = j.optJSONArray("items");
+            if (arr == null || arr.length() == 0) return null;
+            JSONObject o = arr.getJSONObject(0);
+            YtItem it = new YtItem();
+            it.id = o.optString("id", "");
+            it.title = o.optString("title", "");
+            it.dur = o.optInt("dur", 0);
+            return it.id.length() == 0 ? null : it;
+        } catch (Exception e) {
+            Log.e(TAG, "searchYoutube " + wd, e);
+            return null;
+        } finally {
+            if (c != null) try { c.disconnect(); } catch (Exception ignored) {}
+        }
+    }
+
+    /**
+     * 让服务端把这条片缓存好。
+     *
+     * YouTube 那条接口的前台 /api/video 会被判「不是人」而 502，只有后台任务能下，
+     * 所以点播必须分两步：先 prepare（可能等 20 秒），ready=true 再播。
+     */
+    public YtPrep ytPrepare(String id, int h) {
+        YtPrep p = new YtPrep();
+        if (base.length() == 0 || id == null || id.length() == 0) return p;
+        HttpURLConnection c = null;
+        try {
+            URL u = new URL(base + "/yt/prepare?id=" + URLEncoder.encode(id, "UTF-8") + "&h=" + h);
+            c = (HttpURLConnection) u.openConnection();
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(90000);
+            c.setRequestProperty("User-Agent", "CC10/1.0");
+            InputStream is = c.getInputStream();
+            JSONObject j = new JSONObject(readAll(is));
+            is.close();
+            p.ok = j.optBoolean("ok", false);
+            p.ready = j.optBoolean("ready", false);
+            p.id = j.optString("id", id);
+            p.title = j.optString("title", "");
+            p.url = j.optString("url", "");
+            p.msg = j.optString("msg", "");
+            p.pct = j.optDouble("pct", 0);
+            return p;
+        } catch (Exception e) {
+            Log.e(TAG, "ytPrepare " + id, e);
+            p.msg = "连不上片源服务";
+            return p;
+        } finally {
+            if (c != null) try { c.disconnect(); } catch (Exception ignored) {}
+        }
+    }
+
     List<Item> query(String path, String wd, int readTimeoutMs) {
         List<Item> out = new ArrayList<Item>();
         if (base.length() == 0 || wd == null || wd.trim().length() == 0) return out;

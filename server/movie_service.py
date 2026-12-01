@@ -631,6 +631,174 @@ def quark_playlist(host, fid):
     return "\n".join(out) + "\n"
 
 
+# ---------------------------------------------------------------- YouTube 片源
+#
+# 走 mp3.994938.xyz（yt-dlp + ffmpeg 包的一层 API）。为什么不直接用它的
+# 前台 /api/video：那一条会 502「Sign in to confirm you're not a bot」，
+# 而后台任务 /api/video/jobs 是通的（走 WARP 出口）。所以顺序必须是：
+#   1. POST /api/video/jobs 建任务，轮询到 done
+#   2. 再 GET /api/video 拿文件 —— 此时是本地缓存，直链 8MB/s 且支持 Range
+# 第一条实测 3.5MB/s，161MB 的 720p 短片 46 秒下完。
+
+YT_API = "https://mp3.994938.xyz"
+YT_KEY_PATH = os.path.join(HERE, "yt_key.txt")
+YT_READY_PATH = os.path.join(HERE, "yt_ready.json")
+
+_YT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_yt_ready = None
+_yt_lock = threading.Lock()
+_yt_watch = {}          # vid@h -> 正在后台盯着的 job_id
+
+
+def _yt_key():
+    try:
+        with open(YT_KEY_PATH, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return os.environ.get("YT_API_KEY", "")
+
+
+def _yt_get(path, params, timeout=30):
+    key = _yt_key()
+    if not key:
+        raise RuntimeError("缺少 YouTube 接口 key：server/yt_key.txt")
+    p = dict(params or {})
+    p["api_key"] = key
+    url = YT_API + path + ("?" + urllib.parse.urlencode(p) if p else "")
+    with _YT.open(url, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def _yt_post(path, body, timeout=30):
+    key = _yt_key()
+    if not key:
+        raise RuntimeError("缺少 YouTube 接口 key：server/yt_key.txt")
+    url = YT_API + path + "?api_key=" + urllib.parse.quote(key)
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"},
+                                 method="POST")
+    with _YT.open(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def _yt_table():
+    global _yt_ready
+    with _yt_lock:
+        if _yt_ready is None:
+            try:
+                with open(YT_READY_PATH, encoding="utf-8") as f:
+                    _yt_ready = json.load(f)
+            except Exception:
+                _yt_ready = {}
+        return _yt_ready
+
+
+def _yt_remember(vid, h, info):
+    t = _yt_table()
+    t["%s@%d" % (vid, h)] = info
+    try:
+        with open(YT_READY_PATH, "w", encoding="utf-8") as f:
+            json.dump(t, f, ensure_ascii=False, indent=1)
+    except OSError:
+        pass
+
+
+def yt_search(wd, limit=8):
+    j = _yt_get("/api/search", {"q": wd, "limit": limit})
+    out = []
+    for x in j.get("results") or []:
+        out.append({"id": x.get("id"), "title": x.get("title"),
+                    "channel": x.get("channel"), "dur": x.get("duration") or 0,
+                    "thumb": x.get("thumbnail") or ""})
+    return out
+
+
+def _yt_watch_job(job_id, vid, h, title, dur):
+    """后台盯任务，下载完就记进 yt_ready.json，下次点播直接播。"""
+    try:
+        for _ in range(360):          # 最多 30 分钟
+            time.sleep(5)
+            try:
+                q = _yt_get("/api/video/jobs/" + job_id, {})
+            except Exception:
+                continue
+            st = q.get("status")
+            if st == "done":
+                res = q.get("result") or {}
+                _yt_remember(vid, h, {
+                    "title": res.get("title") or title, "dur": res.get("duration") or dur,
+                    "size": res.get("size") or 0, "at": time.time(),
+                })
+                print("[yt] 缓存完成 %s %dp %s" % (vid, h, title))
+                return
+            if st in ("failed", "error"):
+                print("[yt] 缓存失败 %s: %s" % (vid, q.get("error") or q.get("message")))
+                return
+    finally:
+        _yt_watch.pop("%s@%d" % (vid, h), None)
+
+
+def yt_prepare(wd="", vid="", h=720, wait=20):
+    """
+    点播前先把片准备好。返回 dict：
+      ready=True  -> 已经有缓存，可以直接播 /yt.mp4?id=
+      ready=False -> 正在下载，带 pct / msg，过一会儿再问
+    """
+    h = 720 if h not in (360, 480, 720, 1080) else h
+    title, dur = "", 0
+    if not vid:
+        hits = yt_search(wd, limit=1)
+        if not hits:
+            return {"ok": False, "msg": "YouTube 上没搜到「%s」" % wd}
+        vid, title, dur = hits[0]["id"], hits[0]["title"], hits[0]["dur"]
+
+    tbl = _yt_table()
+    hit = tbl.get("%s@%d" % (vid, h))
+    if hit:
+        return {"ok": True, "ready": True, "id": vid, "h": h,
+                "title": hit.get("title") or title, "dur": hit.get("dur") or dur,
+                "url": "/yt.mp4?id=%s&h=%d" % (vid, h)}
+
+    tag = "%s@%d" % (vid, h)
+    if tag not in _yt_watch:
+        j = _yt_post("/api/video/jobs", {"video_id": vid, "height": h, "background": True})
+        jid = j.get("job_id") or ""
+        if not jid:
+            return {"ok": False, "msg": "建缓存任务失败"}
+        _yt_watch[tag] = jid
+        t = threading.Thread(target=_yt_watch_job, args=(jid, vid, h, title, dur),
+                             daemon=True, name="yt-watch")
+        t.start()
+
+    # 同步等一会儿：短片（几十 MB）能一次等到 ready 直接播；长片等不到就把
+    # 进度返回去，让上层报一句「正在缓存」，用户再问一次时通常已经好了。
+    jid = _yt_watch.get(tag, "")
+    deadline = time.time() + wait
+    last_pct, last_msg = 0.0, "正在缓存"
+    while time.time() < deadline:
+        time.sleep(2)
+        try:
+            q = _yt_get("/api/video/jobs/" + jid, {})
+        except Exception:
+            continue
+        st = q.get("status")
+        if st == "done":
+            res = q.get("result") or {}
+            _yt_remember(vid, h, {"title": res.get("title") or title,
+                                  "dur": res.get("duration") or dur,
+                                  "size": res.get("size") or 0, "at": time.time()})
+            return {"ok": True, "ready": True, "id": vid, "h": h,
+                    "title": res.get("title") or title, "dur": res.get("duration") or dur,
+                    "url": "/yt.mp4?id=%s&h=%d" % (vid, h)}
+        if st in ("failed", "error"):
+            return {"ok": False, "msg": q.get("error") or "YouTube 缓存失败"}
+        last_pct = q.get("progress") or 0
+        last_msg = q.get("message") or last_msg
+
+    return {"ok": True, "ready": False, "id": vid, "h": h,
+            "pct": round(last_pct, 1), "msg": last_msg, "title": title, "url": ""}
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -797,6 +965,79 @@ class H(BaseHTTPRequestHandler):
                 self.send_header("X-QC-Cache", "hit" if hit else "miss")
                 self.end_headers()
                 self.wfile.write(body)
+                return
+
+            # ---------- YouTube 片源 ----------
+            if u.path == "/yt/search":
+                if not wd:
+                    self._json({"ok": False, "msg": "缺少 wd"}, 400)
+                    return
+                try:
+                    self._json({"ok": True, "wd": wd, "items": yt_search(wd, limit=8)})
+                except Exception as e:
+                    self._json({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}, 502)
+                return
+
+            if u.path == "/yt/prepare":
+                vid = (q.get("id") or [""])[0].strip()
+                try:
+                    h = int((q.get("h") or ["720"])[0])
+                except ValueError:
+                    h = 720
+                if not wd and not vid:
+                    self._json({"ok": False, "msg": "缺少 wd 或 id"}, 400)
+                    return
+                try:
+                    self._json(yt_prepare(wd=wd, vid=vid, h=h))
+                except Exception as e:
+                    self._json({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}, 502)
+                return
+
+            if u.path == "/yt.mp4":
+                vid = (q.get("id") or [""])[0].strip()
+                try:
+                    h = int((q.get("h") or ["720"])[0])
+                except ValueError:
+                    h = 720
+                hit = _yt_table().get("%s@%d" % (vid, h))
+                if not vid or not hit:
+                    self._json({"ok": False, "msg": "还没缓存好"}, 404)
+                    return
+                up = YT_API + "/api/video?" + urllib.parse.urlencode({
+                    "video_id": vid, "height": h, "api_key": _yt_key()})
+                hdrs = {"User-Agent": UA}
+                rng = self.headers.get("Range") or ""
+                if rng:
+                    hdrs["Range"] = rng
+                try:
+                    r = _YT.open(urllib.request.Request(up, headers=hdrs), timeout=60)
+                except Exception:
+                    self.send_response(502)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if r.status >= 400:
+                    # 服务端缓存被清了，把记录作废，让上层重新 prepare
+                    _yt_table().pop("%s@%d" % (vid, h), None)
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(r.status)
+                for k in ("Content-Type", "Content-Length", "Content-Range",
+                          "Accept-Ranges", "Last-Modified"):
+                    v = r.headers.get(k)
+                    if v:
+                        self.send_header(k, v)
+                self.end_headers()
+                try:
+                    while True:
+                        c = r.read(262144)
+                        if not c:
+                            break
+                        self.wfile.write(c)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
 
             if u.path == "/play":

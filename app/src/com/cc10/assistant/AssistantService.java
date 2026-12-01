@@ -812,6 +812,7 @@ public class AssistantService extends Service {
         if (t == null) return false;
         if (t.contains("天气") || t.contains("气温") || t.contains("歌")) return false;
         if (isDrama(t)) return false;      // 短剧有自己的流程
+        if (isYoutube(t)) return true;     // 「放个油管视频」不含「看」也要接住
         if (t.contains("电影") || t.contains("影片") || t.contains("片子")) return true;
         // 「我想看流浪地球」这类说法不含「电影」二字，但显然是在点片。
         // 电视、电视频道已在 isTv 里先一步拦掉，这里不会误伤。
@@ -956,6 +957,10 @@ public class AssistantService extends Service {
         if (kw.length() == 0) { speak("你想看什么电影？"); return; }
         movieFlowAt = System.currentTimeMillis();
 
+        // 明确说 YouTube/油管 才走这条：YouTube 上没有院线片，搜「沙丘2」只会
+        // 拿到预告和影评，播了就是坑，所以不做默认兜底。
+        if (isYoutube(text)) { playYoutube(kw); return; }
+
         // 搜索通常要几秒，先给个等待画面，否则用户会以为没反应
         try { TvActivity.openLoading(this, "正在查找：" + kw); } catch (Exception ignored) {}
 
@@ -1057,8 +1062,78 @@ public class AssistantService extends Service {
         }
     }
 
-    // ---------------- 短剧点播 ----------------
+    /** 话里点明了 YouTube / 油管 */
+    boolean isYoutube(String t) {
+        if (t == null) return false;
+        String s = t.toLowerCase();
+        return s.contains("youtube") || s.contains("油管") || s.contains("优兔")
+                || s.contains("utube");
+    }
 
+    /** 片名太长，念出来像报菜名 */
+    String shortTitle(String a, String b) {
+        String s = (a == null || a.length() == 0) ? b : a;
+        if (s == null) return "";
+        s = s.replaceAll("[\\[\\]【】()（）|]", " ").replaceAll("\\s+", " ").trim();
+        return s.length() > 22 ? s.substring(0, 22) : s;
+    }
+
+    /**
+     * YouTube 点播。
+     *
+     * 跟采集站最大的不同是「要先下好」：yt-dlp 在前台接口会被判「不是人」而 502，
+     * 只有后台任务能下（实测 3.5MB/s），下完再由本机代理出 mp4（8MB/s、支持拖动）。
+     * 所以这里会先 prepare，短片刻把钟就好；长片报个进度，让用户过会儿再说一次，
+     * 说的时候通常已经缓存完，直接开播。
+     */
+    void playYoutube(String kw) throws Exception {
+        String k = kw == null ? "" : kw.replace("YouTube", "").replace("youtube", "")
+                .replace("油管", "").replace("优兔", "").replace("视频", "").trim();
+        if (k.length() == 0) { speak("你想在 YouTube 上看什么？"); return; }
+        kw = k;
+        try { TvActivity.openLoading(this, "正在 YouTube 找：" + kw); } catch (Exception ignored) {}
+        musicUnlockUntil = System.currentTimeMillis() + 2 * 60 * 1000L;
+        silenceStreams();
+        if (music.isActive()) music.stop();
+        if (live != null) { try { live.stop(); } catch (Exception ignored) {} }
+
+        MovieClient client = new MovieClient(movieService());
+        MovieClient.YtItem it = client.searchYoutube(kw);
+        if (it == null) {
+            Log.i(TAG, "yt not found: " + kw);
+            musicUnlockUntil = 0;
+            say("YouTube 上没找到" + kw + "。");
+            TvActivity.closeMovie();
+            if (TvActivity.instance == null) silenceStreams();
+            return;
+        }
+        Log.i(TAG, "yt: " + it.title + " | " + it.dur + "s | " + it.id);
+
+        MovieClient.YtPrep p = client.ytPrepare(it.id, 720);
+        if (!p.ok) {
+            Log.i(TAG, "yt prepare failed: " + p.msg);
+            musicUnlockUntil = 0;
+            say("YouTube 这边没准备好：" + p.msg);
+            TvActivity.closeMovie();
+            if (TvActivity.instance == null) silenceStreams();
+            return;
+        }
+        if (!p.ready) {
+            Log.i(TAG, "yt still caching: " + p.pct + "%");
+            say("找到" + shortTitle(p.title, it.title) + "，正在缓存"
+                    + (p.pct > 0 ? "，已经 " + (int) p.pct + "%" : "")
+                    + "，过一会儿再跟我说一次。");
+            musicUnlockUntil = 0;
+            TvActivity.closeMovie();
+            if (TvActivity.instance == null) silenceStreams();
+            return;
+        }
+        Log.i(TAG, "yt play: " + p.title + " | " + p.url);
+        say("正在播放" + shortTitle(p.title, it.title) + "。");
+        TvActivity.openExternal(this, movieService() + p.url);
+    }
+
+    // ---------------- 短剧点播 ----------------
     /** 短剧相关说法：短剧 / 漫剧 / 微短剧 */
     boolean isDrama(String t) {
         if (t == null) return false;
@@ -2727,7 +2802,7 @@ public class AssistantService extends Service {
                     + "格式：{\"intent\":\"...\",\"title\":\"...\"}\n"
                     + "intent 必须是以下之一：\n"
                     + "  drama   想看短剧/微短剧（一集几分钟、几十上百集那种）\n"
-                    + "  movie   想看长视频：电影、电视剧、综艺、动漫（不是短剧）\n"
+                    + "  movie   想看长视频：电影、电视剧、综艺、动漫，以及 YouTube/油管上的视频（不是短剧）\n"
                     + "  music   想听歌、放音乐\n"
                     + "  volume  调音量（大声点、小声点、静音、音量调到N）\n"
                     + "  control 播放控制（暂停、继续、上一集、下一集、跳到第N集、快进、快退、停止、退出）\n"

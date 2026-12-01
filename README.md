@@ -298,6 +298,29 @@ cookie 放 `server/quark_cookie.txt`（已 gitignore），也可以给环境变�
 客户端只在采集站**确实搜不到**时才走这条（慢 3~15 秒）；想反过来（网盘优先）
 把 `config.json` 里的 `movie_quark_first` 设成 `"1"`。
 
+### YouTube 片源：只在明说「油管」时才走
+
+家里另有一台服务器跑 `mp3.994938.xyz`（yt-dlp + ffmpeg 包的 API，见它的 `/docs`），
+能搜 YouTube、提 mp3、抽字幕。电影这边只用了它的视频能力。
+
+**它有个坑**：前台 `/api/video` 会被判「不是人」直接 502（`Sign in to confirm you're not a bot`），
+但后台任务 `/api/video/jobs` 是通的（走 WARP 出口）。所以顺序必须是先建任务、等下载完，
+再取文件 —— 那一步已经是本地缓存，直链 8MB/s 且支持 Range。
+
+实测：720p、635 秒的短片 161MB，46 秒下完（3.5MB/s）；经本机代理吐给电视约 1.85MB/s，
+对 720p 的 0.3MB/s 够用四倍。
+
+```
+GET /yt/search?wd=Big Buck Bunny        -> 搜 8 条（id/title/dur/channel/thumb）
+GET /yt/prepare?wd=...&h=720            -> 建缓存任务并等最多 20 秒；ready=true 才给 url
+GET /yt.mp4?id=<vid>&h=720              -> 本机代理 mp4，支持 Range
+```
+
+key 放 `server/yt_key.txt`（已 gitignore），缓存记录写 `yt_ready.json`。
+
+**为什么不默认兜底**：YouTube 上没有院线片，搜《沙丘2》只会拿到预告和影评，播了就是坑。
+所以只有话里带「YouTube / 油管 / 优兔」才走这条；采集站和夸克都失败时也不自动落过去。
+
 ### 电视剧走百度网盘？实测不行（先记账）
 
 百度网盘接口本身是通的（`bdpan` token + `bd_direct.py`，能拿 dlink），但**限速是按账号等级**的：
