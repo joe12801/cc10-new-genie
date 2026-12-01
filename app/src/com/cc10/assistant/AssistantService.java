@@ -1140,7 +1140,9 @@ public class AssistantService extends Service {
         new Thread(new Runnable() {
             public void run() { say("正在打开红果短剧"); }
         }).start();
-        if (playDramaViaApi(kw)) {
+        // 第二个参数是「用户原话」：搜不到时靠它让模型判断到底想看哪部，
+        // 校验有没有播错时也拿它比（片名往往比嘴上说的完整）。
+        if (playDramaViaApi(kw, text)) {
             Log.i(TAG, "drama via hongguo api: " + kw);
             lastDramaKw = kw;
             lastDramaAt = System.currentTimeMillis();
@@ -1629,7 +1631,7 @@ public class AssistantService extends Service {
      *
      * @return 接口确认已经在放这部
      */
-    boolean playDramaViaApi(String kw) {
+    boolean playDramaViaApi(String kw, String spoken) {
         if (kw == null || kw.length() == 0) return false;
 
         int sw = 1280, shh = 800;
@@ -1671,43 +1673,27 @@ public class AssistantService extends Service {
         if (base.length() == 0) { Log.w(TAG, "hg: no control url"); return false; }
         Log.i(TAG, "hg control: " + base);
 
-        String q = kw.replace("\\", "").replace("\"", "");
-        String sr = hgApi(base, "{\"action\":\"search\",\"kind\":\"search\",\"page\":1,\"query\":\""
-                + q + "\"}");
-        if (sr.length() == 0) { Log.w(TAG, "hg: search failed"); return false; }
+        // 红果的搜索是严格子串匹配，用户那句话多半搜不到（多字/错字），
+        // 所以按梯队试：原词 → 逐字缩短 → 中段切片 → 模型猜名。
+        StringBuilder usedQ = new StringBuilder();
+        org.json.JSONArray arr = hgSearchLadder(base, kw, spoken, usedQ);
+        if (arr == null) {
+            Log.w(TAG, "hg: no result for " + kw);
+            sh("input keyevent 4");
+            return false;
+        }
+        String q = usedQ.toString();
+        Log.i(TAG, "hg search: " + kw + " -> " + q + " (" + arr.length() + "条)");
 
         String id = "", name = "";
         int scope = 0;
         try {
-            org.json.JSONArray arr = new org.json.JSONObject(sr).optJSONArray("items");
-            if (arr == null || arr.length() == 0) {
-                Log.w(TAG, "hg: no result for " + kw);
-                sh("input keyevent 4");
-                return false;
-            }
-            // 完全同名优先（「万妖图录传」要的是全 60 集那部，不是搜出来的第一季），
-            // 退一步取以它开头且最短的，避免落到「第十五季」上
-            for (int i = 0; i < arr.length(); i++) {
-                org.json.JSONObject it = arr.getJSONObject(i);
-                String t = it.optString("title", "");
-                if (t.equals(kw)) {
-                    id = it.optString("id"); name = t; scope = it.optInt("scope", 0);
-                    break;
-                }
-            }
-            if (id.length() == 0) {
-                for (int i = 0; i < arr.length(); i++) {
-                    org.json.JSONObject it = arr.getJSONObject(i);
-                    String t = it.optString("title", "");
-                    if (t.startsWith(kw) && (name.length() == 0 || t.length() < name.length())) {
-                        id = it.optString("id"); name = t; scope = it.optInt("scope", 0);
-                    }
-                }
-            }
-            if (id.length() == 0) {
-                org.json.JSONObject it = arr.getJSONObject(0);
-                id = it.optString("id"); name = it.optString("title", ""); scope = it.optInt("scope", 0);
-            }
+            int idx = hgChoose(arr, spoken, kw, q);
+            org.json.JSONObject it = arr.getJSONObject(idx);
+            id = it.optString("id");
+            name = it.optString("title", "");
+            scope = it.optInt("scope", 0);
+            if (id.length() == 0) { sh("input keyevent 4"); return false; }
         } catch (Exception e) {
             Log.w(TAG, "hg search parse failed", e);
             sh("input keyevent 4");
@@ -1748,13 +1734,354 @@ public class AssistantService extends Service {
                             + hgApi(base, "{\"action\":\"resume\"}"));
                     continue;      // 让它再跑一轮，确认真的动起来了
                 }
-                if (t.length() == 0 || t.contains(kw) || kw.contains(t)) return true;
-                Log.w(TAG, "hg picked wrong: want=" + kw + " got=" + t);
-                return false;
+                // 实际标题常常比嘴上说的更完整（说「聚宝仙盆砸灵根」，真名是
+                // 《聚宝仙盆之杂灵根才是真BOSS》），而且带同音错字，纯比子串会
+                // 把「播对了」误判成「播错了」，进而退回更不准的中继。所以按
+                // 「共享汉字够多」判同一部。
+                // 回到这里只做个记录，不再据此判失败。片名是模型在真实候选里挑的，
+                // 用户又可能只在描述剧情，这时按字面判「播错」会把正常情况打回去，
+                // 变成电视上明明在放、嘴里却说「没找到」，然后去中继白找一圈。
+                if (t.length() > 0 && !(t.contains(kw) || kw.contains(t)
+                        || hgSharedChars(spoken, t) >= 2)) {
+                    Log.w(TAG, "hg title differs from speech: want=" + kw + " got=" + t);
+                }
+                return true;
             } catch (Exception ignored) {}
         }
         // 接口已经受理，电视可能还在缓冲；查不到状态别急着判失败去换中继
         return true;
+    }
+
+    /**
+     * 按梯队把搜索词丢给红果，返回第一份有结果的东西。
+     *
+     * 实测红果搜索是严格子串匹配：搜索词必须原样出现在标题里，多一字、少一字、
+     * 错一字都是 0 条（「聚宝仙盆砸灵根」「聚宝仙盆杂灵根」「聚宝仙盆之神界篇」
+     * 全空，只有「聚宝仙盆」能搜到）。所以顺序是：
+     *
+     *   一、原词。用户说得准就直接中，最常见的情况只花一次请求。
+     *   二、逐字缩短的前缀链。「聚宝仙盆砸灵根」→「聚宝仙盆砸灵」→…→「聚宝仙盆」，
+     *       命中即停。保留得越长红果排得越准（搜「聚宝仙盆」第一条是正季，
+     *       搜「聚宝」第一条就跑到第十七季去了），所以砍到能搜到就不要再砍。
+     *   三、中段切片。有些剧名的特征在后半段（「杂灵根才是真BOSS」比「聚宝仙盆」
+     *       独特得多），前缀全空时按长度递减试一遍中间窗口。
+     *   四、模型猜名。前面全空说明用户根本没在念片名，交给模型联想。
+     *
+     * @param used 出参：真正命中的那个词（挑片和事后校验都要用它）
+     * @return 最多 10 条候选；全空给 null
+     */
+    org.json.JSONArray hgSearchLadder(String base, String kw, String spoken, StringBuilder used) {
+        String k = hgClean(kw);
+        if (k.length() == 0) return null;
+
+        // 一、原词
+        org.json.JSONArray a = hgSearchOne(base, k);
+        if (a != null) {
+            if (hgLooksRelevant(a, spoken)) { used.setLength(0); used.append(k); return a; }
+            Log.i(TAG, "hg search: " + k + " hit but irrelevant, keep looking");
+        }
+
+        // 二、前缀链。片名极少超过 8 个字，口语再长也先切到 8 位，不然要试十几次。
+        // 下限取一半：砍掉四分之三还叫「同名」是不成立的 —— 实测「捡了个破盆子
+        // 砸人升级」一路砍到「捡了个」，红果真返回 3 条《捡了个失忆女魔头当娘子》
+        // 这种毫不相干的剧，播出去就是乱放。
+        String head = k.length() > 8 ? k.substring(0, 8) : k;
+        int floor = Math.max(3, (head.length() + 1) / 2);
+        for (int n = head.length() - 1; n >= floor; n--) {
+            String t = head.substring(0, n);
+            a = hgSearchOne(base, t);
+            Log.i(TAG, "hg search prefix: " + t + " -> " + (a == null ? 0 : a.length()));
+            if (a != null) {
+                if (hgLooksRelevant(a, spoken)) { used.setLength(0); used.append(t); return a; }
+                // 命中了却对不上：再往下砍只会更泛，没意义，直接换招
+                Log.i(TAG, "hg search prefix: " + t + " irrelevant, give up on prefixes");
+                break;
+            }
+        }
+
+        // 三、中段切片：有些剧名的特征词在后半段（「杂灵根才是真BOSS」比「聚宝仙盆」
+        // 独特得多）。同样不许缩太狠，最多试 6 次，别让点播变慢。
+        int budget = 6;
+        int minLen = Math.max(4, (k.length() + 1) / 2);
+        for (int len = k.length() - 2; len >= minLen && budget > 0; len--) {
+            for (int st = 1; st + len <= k.length() && budget > 0; st++) {
+                String t = k.substring(st, st + len);
+                budget--;
+                a = hgSearchOne(base, t);
+                Log.i(TAG, "hg search mid: " + t + " -> " + (a == null ? 0 : a.length()));
+                if (a != null && hgLooksRelevant(a, spoken)) {
+                    used.setLength(0); used.append(t); return a;
+                }
+            }
+        }
+
+        // 四、模型猜名
+        return hgSearchByGuess(base, k, spoken, used);
+    }
+
+    /**
+     * 这批结果里有没有一条跟用户原话真的对得上。
+     *
+     * 光「搜到了」不算数：搜「捡了个」能搜到三条，全是别的剧。判据是至少两个
+     * 「实词汉字」重合 —— 「的、了、个」这种谁都有，不能算。
+     */
+    boolean hgLooksRelevant(org.json.JSONArray arr, String spoken) {
+        if (arr == null) return false;
+        int n = Math.min(arr.length(), 10);
+        for (int i = 0; i < n; i++) {
+            org.json.JSONObject it = arr.optJSONObject(i);
+            if (it == null) continue;
+            if (hgRealChars(spoken, it.optString("title", "")) >= 2) return true;
+        }
+        return false;
+    }
+
+    /** 两串共有的「实词」汉字个数（虚词不算） */
+    int hgRealChars(String a, String b) {
+        if (a == null || b == null) return 0;
+        Set<Character> sa = new HashSet<Character>();
+        for (int i = 0; i < a.length(); i++) {
+            char c = a.charAt(i);
+            if (isHan(c) && !isStopChar(c)) sa.add(c);
+        }
+        int n = 0;
+        Set<Character> seen = new HashSet<Character>();
+        for (int i = 0; i < b.length(); i++) {
+            char c = b.charAt(i);
+            if (isHan(c) && !isStopChar(c) && sa.contains(c) && seen.add(c)) n++;
+        }
+        return n;
+    }
+
+    /** 这些字几乎每句话都有，拿来判断「像不像」会全中，要排掉 */
+    boolean isStopChar(char c) {
+        return "的了个一是就都在有和与之什么这那你我他她它们很还也把被给让对从到为没不要会能想看做说点".indexOf(c) >= 0;
+    }
+
+    /** 搜一次，没有结果给 null（有结果时最多 10 条，红果一页就给这些） */
+    org.json.JSONArray hgSearchOne(String base, String q) {
+        if (q == null || q.length() == 0) return null;
+        String sr = hgApi(base, "{\"action\":\"search\",\"kind\":\"search\",\"page\":1,\"query\":\""
+                + q.replace("\\", "").replace("\"", "") + "\"}");
+        if (sr.length() == 0) return null;
+        try {
+            org.json.JSONArray a = new org.json.JSONObject(sr).optJSONArray("items");
+            return (a == null || a.length() == 0) ? null : a;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * 最后一招：让模型凭自己的知识猜几个片名，逐个搜。
+     *
+     * 走到这里说明用户压根没在念片名（「那个捡了破盆子砸人升级的短剧」），
+     * 前面的截断全落空。模型不一定猜得中，猜中就是白捡，猜不中也不比直接
+     * 报「没找到」更差。
+     */
+    org.json.JSONArray hgSearchByGuess(String base, final String kw, final String spoken, StringBuilder used) {
+        try {
+            java.util.concurrent.FutureTask<String> task =
+                    new java.util.concurrent.FutureTask<String>(
+                            new java.util.concurrent.Callable<String>() {
+                                public String call() throws Exception {
+                                    String sys = "用户在找一部短剧，但他说的是口语：可能记混了名字，"
+                                            + "也可能只在描述剧情。请猜 3 个他可能想看的短剧名，"
+                                            + "一行一个，只写片名，不要序号、不要解释。\n"
+                                            + "必须是真实存在的中文短剧；不确定就输出空，不要编造。\n"
+                                            + "必须对得上用户话里的具体特征（比如「破盆子」对应《聚宝仙盆》），"
+                                            + "只是题材相近、听着像那类剧的，一律不要输出。";
+                                    return askLLMOnce(sys, kw, 90);
+                                }
+                            });
+            llmExec.execute(task);
+            String r = task.get(4, TimeUnit.SECONDS);
+            if (r == null) return null;
+            for (String line : r.split("\n")) {
+                String cand = hgClean(line.replaceAll("^\\s*[0-9一二三四五六七八九]+[.、)）]?\\s*", ""));
+                if (cand.length() < 2 || cand.length() > 20) continue;
+                org.json.JSONArray a = hgSearchOne(base, cand);
+                Log.i(TAG, "hg guess: " + cand + " -> " + (a == null ? 0 : a.length()));
+                if (a == null) continue;
+                // 猜名这条路要留一道最低门槛：模型经常给出「题材相近」的剧，
+                // 实测「捡了个破盆子砸人升级」被猜成《我不是神仙》——听着合理，
+                // 其实毫无关系。至少得跟原话有一个实词重合（「破盆子」对「盆」）。
+                String top = a.optJSONObject(0) == null ? "" : a.optJSONObject(0).optString("title", "");
+                if (hgRealChars(spoken, top) < 1) {
+                    Log.i(TAG, "hg guess: " + top + " shares nothing with speech, skip");
+                    continue;
+                }
+                used.setLength(0); used.append(cand); return a;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "hg guess failed", e);
+        }
+        return null;
+    }
+
+    /**
+     * 从候选里挑出用户真正想看的那一部。
+     *
+     * 这一步是「猜」的关键。说「聚宝仙盆砸灵根」时，片库回的是《聚宝仙盆》
+     * 《聚宝仙盆之杂灵根才是真BOSS》《聚宝仙盆神界篇》一大串，字面上前两条
+     * 都带「聚宝仙盆」，只有语义能分出「砸灵根」=「杂灵根」。所以先让模型挑，
+     * 挑不出来再按字面兜底。
+     */
+    int hgChoose(org.json.JSONArray arr, String spoken, String kw, String q) {
+        int n = arr.length();
+        if (n <= 1) return 0;
+
+        // 原话里还有片名之外的实词：说明他要的是这个名字一族里更具体的那部。
+        // 说「聚宝仙盆砸灵根」，片库里《聚宝仙盆》和《聚宝仙盆之杂灵根才是真BOSS》
+        // 并存，光看搜到的第一跳是「聚宝仙盆」，就会播成 119 集那部正剧。
+        //
+        // 判据很直白：多出来的字能不能在候选标题里找到。
+        //   「砸灵根」→《…之杂灵根才是真BOSS》里有「灵」「根」，说明这是真特征；
+        //   「屠龙」  →《万妖图录传》里一个都没有，说明只是语音听错了，不用折腾。
+        Set<Character> extra = hgExtraSet(spoken, kw);
+        int extraHit = 0;
+        for (int i = 0; i < n; i++) {
+            org.json.JSONObject it = arr.optJSONObject(i);
+            String t = it == null ? "" : it.optString("title", "");
+            int h = 0;
+            for (Character c : extra) if (t.indexOf(c) >= 0) h++;
+            if (h > extraHit) extraHit = h;
+        }
+
+        // 说全了、也没多出有意义的字，候选里又有同名那部：直接用，省一次模型调用。
+        // 「万妖图录传」这种最常见的情况走这条，一毫秒都不多花。
+        if (extraHit == 0 && q.equals(hgClean(kw))) {
+            for (int i = 0; i < n; i++) {
+                org.json.JSONObject it = arr.optJSONObject(i);
+                if (it != null && q.equals(it.optString("title", ""))) {
+                    Log.i(TAG, "hg choose: exact #" + (i + 1) + " " + q);
+                    return i;
+                }
+            }
+        }
+        if (extraHit > 0) Log.i(TAG, "hg choose: extra words hit " + extraHit + ", ask llm");
+
+        int p = llmPickDrama(spoken, arr);
+        if (p >= 0 && p < n) { Log.i(TAG, "hg choose: llm #" + (p + 1)); return p; }
+
+        // 模型不可用、或说「都不像」：按跟用户原话共享的汉字数打分。
+        // 「第N季」扣分 —— 用户一般说的是正季，不是第十七季。
+        int best = 0, bestScore = Integer.MIN_VALUE;
+        for (int i = 0; i < n; i++) {
+            org.json.JSONObject it = arr.optJSONObject(i);
+            String t = it == null ? "" : it.optString("title", "");
+            int sc = hgSharedChars(spoken, t);
+            if (t.matches(".*第[一二三四五六七八九十百零0-9]+季.*")) sc -= 3;
+            if (sc > bestScore) { bestScore = sc; best = i; }
+        }
+        Log.i(TAG, "hg choose: literal #" + (best + 1) + " score=" + bestScore);
+        return best;
+    }
+
+    /**
+     * 让模型在真实候选里挑一部。
+     *
+     * 模型不知道片库里有什么，但它知道「砸灵根」八成是「杂灵根」的误听，也能看出
+     * 哪条标题同时命中了用户说过的所有特征词。它只在真实候选里选，编不出不存在的剧。
+     */
+    int llmPickDrama(String spoken, org.json.JSONArray arr) {
+        try {
+            final int n = Math.min(arr.length(), 10);
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < n; i++) {
+                org.json.JSONObject it = arr.optJSONObject(i);
+                if (it == null) continue;
+                sb.append(i + 1).append(". ").append(it.optString("title", ""));
+                String badge = it.optString("badge", "");
+                if (badge.length() > 0) sb.append("（").append(badge).append("）");
+                sb.append("\n");
+            }
+            final String sys = "你是短剧点播的选片器。用户想看某部短剧，但他是用嘴说的：\n"
+                    + "· 会多说或少说几个字\n"
+                    + "· 会有同音错字，要按读音和语义合并着看（砸≈杂、坠≈赘、战≈斩、屠龙≈图录）\n"
+                    + "· 也可能在描述剧情，不是在念片名\n"
+                    + "下面是片库里搜到的候选，只有一部分字对得上。选出用户真正想看的那一部，"
+                    + "只输出候选前面的序号数字，不要输出任何其它字符。\n"
+                    + "判断顺序：\n"
+                    + "1. 用户说到的特征词，候选标题里能对上的优先\n"
+                    + "2. 同一部剧有正季（没有副标题、没有季号）时，优先选正季；"
+                    + "只有用户明确说到了副标题里的词（例如「灵根」「神界」），才选带副标题的那部\n"
+                    + "3. 有很多「第N季」时，选没有季号的那一条\n"
+                    + "如果确实都不像，输出 0。";
+            final String u = "用户说：" + (spoken == null ? "" : spoken) + "\n候选：\n" + sb;
+            java.util.concurrent.FutureTask<String> task =
+                    new java.util.concurrent.FutureTask<String>(
+                            new java.util.concurrent.Callable<String>() {
+                                public String call() throws Exception { return askLLMOnce(sys, u, 8); }
+                            });
+            llmExec.execute(task);
+            String r;
+            try {
+                r = task.get(3, TimeUnit.SECONDS);
+            } catch (java.util.concurrent.TimeoutException te) {
+                task.cancel(true);
+                Log.w(TAG, "llm drama pick timeout");
+                return -1;
+            }
+            int idx = -1;
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("[0-9]+").matcher(r == null ? "" : r);
+            if (m.find()) idx = Integer.parseInt(m.group());
+            Log.i(TAG, "llm drama pick: [" + r + "] -> " + idx);
+            if (idx <= 0 || idx > n) return -1;
+            return idx - 1;
+        } catch (Exception e) {
+            Log.w(TAG, "llm drama pick failed", e);
+            return -1;
+        }
+    }
+
+    /** 两串共有多少个不同的汉字（标点、数字、字母都不算） */
+    int hgSharedChars(String a, String b) {
+        if (a == null || b == null) return 0;
+        Set<Character> sa = new HashSet<Character>();
+        for (int i = 0; i < a.length(); i++) {
+            char c = a.charAt(i);
+            if (isHan(c)) sa.add(c);
+        }
+        int n = 0;
+        Set<Character> seen = new HashSet<Character>();
+        for (int i = 0; i < b.length(); i++) {
+            char c = b.charAt(i);
+            if (isHan(c) && sa.contains(c) && seen.add(c)) n++;
+        }
+        return n;
+    }
+
+    boolean isHan(char c) { return c >= 0x4E00 && c <= 0x9FFF; }
+
+    /**
+     * 原话里、片名之外还剩哪些实词。
+     *
+     * 「我要看聚宝仙盆砸灵根什么短剧」跟片名「聚宝仙盆」一比，多出「砸」「灵」「根」。
+     * 这三个字就是用户和片库之间唯一的桥：要看它出没出现在候选标题里，才知道用户
+     * 是在说一部更具体的剧，还是只是把名字听错了。
+     *
+     * @return 多出来的汉字集合（「我想看」「什么短剧」这类口水不算）
+     */
+    Set<Character> hgExtraSet(String spoken, String kw) {
+        Set<Character> out = new HashSet<Character>();
+        if (spoken == null) return out;
+        String fill = "我要看想放播放帮找这那个的短剧漫微什么一部请给我能吗呀啊嗯";
+        Set<Character> inKw = new HashSet<Character>();
+        String k = hgClean(kw);
+        for (int i = 0; i < k.length(); i++) inKw.add(k.charAt(i));
+        for (int i = 0; i < spoken.length(); i++) {
+            char c = spoken.charAt(i);
+            if (isHan(c) && !inKw.contains(c) && fill.indexOf(c) < 0) out.add(c);
+        }
+        return out;
+    }
+
+    /** 去掉空白、引号、书名号和常见标点，只留能拿去搜的字 */
+    String hgClean(String s) {
+        if (s == null) return "";
+        return s.replaceAll("[\\s《》〈〉<>\"'“”‘’「」『』【】\\[\\]()（）,，.。!！?？、;；:：…—~～/\\\\|\\-]", "").trim();
     }
 
     /**
@@ -2394,10 +2721,16 @@ public class AssistantService extends Service {
                     + "  tv      对电视本身的操作（打开某个应用、关机、调亮度）\n"
                     + "  chat    其他一切（闲聊、问问题、问天气、问时间）\n"
                     + "title：只在 drama/movie/music 时填作品名本身，其余填空字符串。\n"
-                    + "重要：语音识别常把生僻名字写成同音字，例如「万妖图录传」被识别成\n"
+                    + "只去掉「我想看」「帮我放」「什么短剧」这类口水话，用户说的其它字一个都别丢。\n"
+                    + "语音识别常把生僻名字写成同音字，例如「万妖图录传」被识别成\n"
                     + "「万妖屠龙传」、「赘婿」被识别成「坠婿」、「斩神」被识别成「战神」。\n"
                     + "如果 title 看着像谐音错字，请输出你认为正确的原名；拿不准就原样输出，\n"
-                    + "绝对不要编造一个不存在的新名字。";
+                    + "绝对不要编造一个不存在的新名字。\n"
+                    + "重要：不要为了「看起来像个正经片名」而砍字。宁可留着多余的字，\n"
+                    + "也不要擅自缩成一个你熟悉的短名 —— 后面要拿它去片库里对真实标题，\n"
+                    + "多留的字恰恰是区分同一系列不同剧的唯一线索。\n"
+                    + "例：「我要看聚宝仙盆砸灵根什么短剧」→ title 填「聚宝仙盆砸灵根」，\n"
+                    + "不要只填「聚宝仙盆」。";
             String r = askLLMOnce(sys, text, 90);
             if (r == null) return "";
             int a = r.indexOf('{'), b = r.lastIndexOf('}');
