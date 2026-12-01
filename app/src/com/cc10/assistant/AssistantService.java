@@ -27,6 +27,22 @@ public class AssistantService extends Service {
     static final long WAKE_ACK_TIMEOUT_MS = 15000L;
     volatile boolean audioApplied = false;
     volatile long cfgMtime = -1;
+
+    // ---- 官方技能答复（复用天猫精灵云端能力）----
+    /** 等待官方答复时非空；收到 Speak 文本后写入 */
+    volatile String officialReply = null;
+    /** 最近处理过的 commandId，防止同一条答复重复播报 */
+    volatile String lastCommandId = "";
+    volatile String lastOfficialText = "";
+    /** 是否正在等待官方答复（只有 true 时收到的 Speak 文本才算答复） */
+    volatile boolean awaitingOfficial = false;
+    static final long OFFICIAL_WAIT_MS = 8000L;
+    /** 命中这些词的查询优先交给天猫精灵官方处理 */
+    static final String[] OFFICIAL_KEYS = {
+            "天气", "气温", "下雨", "下雪", "几度", "空气质量", "雾霾", "台风",
+            "限行", "股票", "股价", "汇率", "几点", "日期", "农历",
+            "百科", "是谁", "什么是", "多少度"
+    };
     JSONArray chatHistory = new JSONArray();
     long lastChatTime = 0;
 
@@ -132,17 +148,137 @@ public class AssistantService extends Service {
         return clean.length() == 0;
     }
 
+    /** 这条查询是否适合交给天猫精灵官方技能处理（天气等实时数据） */
+    boolean shouldUseOfficial(String t) {
+        for (String k : OFFICIAL_KEYS) if (t.contains(k)) return true;
+        return false;
+    }
+
+    /** 从 Websocket-gateway 行里提取 Speak 文本 */
+    String extractSpeakText(String line) {
+        int ti = line.indexOf("\"commandName\":\"Speak\"");
+        if (ti < 0) return null;
+        int pi = line.indexOf("\"text\":\"", ti);
+        if (pi < 0) return null;
+        pi += 8;
+        int end = line.indexOf('"', pi);
+        if (end <= pi) return null;
+        return line.substring(pi, end).trim();
+    }
+
+    /** 从行里提取 commandId（用于去重） */
+    String extractCommandId(String line) {
+        int ci = line.indexOf("\"commandId\":\"");
+        if (ci < 0) return "";
+        ci += 13;
+        int end = line.indexOf('"', ci);
+        return end > ci ? line.substring(ci, end) : "";
+    }
+
+    /** 收到官方 Speak 文本：若正在等待，则唤醒等待方 */
+    void onOfficialReply(String line) {
+        try {
+            String text = extractSpeakText(line);
+            if (text == null || text.length() == 0) return;
+            String cid = extractCommandId(line);
+            if (cid.length() > 0 && cid.equals(lastCommandId)) return;
+            lastCommandId = cid;
+            onOfficialText(text, line.length() > 3900);
+        } catch (Exception e) { Log.e(TAG, "official", e); }
+    }
+
+    /** 统一的官方文本入口（带去重） */
+    void onOfficialText(String text, boolean possiblyTruncated) {
+        if (text == null) return;
+        text = text.trim();
+        if (text.length() == 0) return;
+        // 精灵自己的闲聊/提示语，不是技能答复
+        if (isGenieChatter(text)) {
+            Log.i(TAG, "official text is chatter, skip: " + text);
+            return;
+        }
+        if (text.equals(lastOfficialText)) return;   // 同一句重复到达不重复播
+        lastOfficialText = text;
+        // 只有正在等待官方答复时才记录，避免把精灵的闲聊当成答复
+        if (!awaitingOfficial) {
+            Log.i(TAG, "official text ignored (not awaiting): " + text);
+            return;
+        }
+        if (possiblyTruncated) {
+            Log.w(TAG, "official text may be truncated: " + text);
+        }
+        Log.i(TAG, "official reply: " + text);
+        officialReply = text;
+    }
+
+    /** 过滤精灵的寒暄/兜底话术 */
+    boolean isGenieChatter(String t) {
+        return t.contains("主人你还在吗") || t.contains("我在听呢")
+                || t.contains("没有听清") || t.contains("请您再说一遍")
+                || t.contains("没听懂") || t.contains("网络不太好");
+    }
+
+    /**
+     * 等待官方答复最多 OFFICIAL_WAIT_MS。
+     * 拿到则朗读并返回 true；超时返回 false 交由大模型兜底。
+     */
+    boolean waitAndSpeakOfficial() {
+        long deadline = System.currentTimeMillis() + OFFICIAL_WAIT_MS;
+        awaitingOfficial = true;
+        try {
+            while (System.currentTimeMillis() < deadline) {
+                String r = officialReply;
+                if (r != null) {
+                    officialReply = null;
+                    try {
+                        speak(r);
+                    } catch (Exception e) { Log.e(TAG, "speakOfficial", e); }
+                    return true;
+                }
+                // 50ms 轮询：官方答复通常 300~500ms 到达，过长间隔会明显拖慢响应
+                try { Thread.sleep(50); } catch (Exception ignored) {}
+            }
+            return false;
+        } finally {
+            awaitingOfficial = false;
+        }
+    }
+
     void startLogcatReader() {
         Thread t = new Thread(new Runnable() { public void run() {
             // lastSession 提到外层：logcat 进程重启后不会重复处理同一 session
             String lastSession = "";
             while (true) {
                 try {
-                    java.lang.Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "logcat -v time NativeClientCallback:V VadStateMachine:V *:S"});
+                    java.lang.Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "logcat -v time NativeClientCallback:V VadStateMachine:V Websocket-gateway:V *:S"});
                     BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
                     String line;
                     String marker = "finish=1, asr=";
                     while ((line = r.readLine()) != null) {
+                        // 官方技能答复：三条路径从短到长，优先用最不易被 logcat 截断的
+                        if (line.contains("asrToClient") && line.contains("{tts=")) {
+                            // 形如 asrToClient = Bundle[{tts=文本, extra={...}}]
+                            int i = line.indexOf("{tts=");
+                            int e = line.indexOf(", extra=", i);
+                            if (e < 0) e = line.indexOf("}", i);
+                            if (e > i) {
+                                String t = line.substring(i + 5, e).trim();
+                                if (t.length() > 0 && !t.equals("null")) onOfficialText(t, true);
+                            }
+                        } else if (line.contains("ttsTextCallback data = ")) {
+                            String key = "ttsTextCallback data = ";
+                            int i = line.indexOf(key);
+                            int e = line.indexOf(" extra =", i);
+                            if (e < 0) e = line.length();
+                            if (e > i) {
+                                String t = line.substring(i + key.length(), e).trim();
+                                // logcat 单行上限会截断超长 JSON，末尾残缺时标记
+                                boolean truncated = line.length() > 3900;
+                                if (t.length() > 0 && !t.equals("null")) onOfficialText(t, truncated);
+                            }
+                        } else if (line.contains("receive text") && line.contains("\"commandName\":\"Speak\"")) {
+                            onOfficialReply(line);
+                        }
                         if (line.contains("dirty=\u5929\u732b\u7cbe\u7075")) {
                             // clean 为空说明用户只喊了唤醒词、还没开口，才应答「我在」
                             // clean 非空说明已在说话，此时插话会盖住用户声音
@@ -168,6 +304,8 @@ public class AssistantService extends Service {
                                 if (text.length() > 0 && !sid.equals(lastSession)) {
                                     lastSession = sid;
                                     wakeAcked = false;
+                                    // 新一轮查询开始，丢弃上一轮残留的官方答复
+                                    officialReply = null;
                                     Log.i(TAG, "asr: " + text);
                                     handle(text);
                                 }
@@ -197,6 +335,18 @@ public class AssistantService extends Service {
                 if (isMusic(text)) { handleMusic(text); return; }
                 boolean wasPlaying = music.isPlaying();
                 if (wasPlaying) music.pause();
+                // 实时数据类问题（天气/股票/限行等）交给天猫精灵官方技能，
+                // 从 logcat 读它生成的答复文字，再用我们的 TTS 播报。
+                if (shouldUseOfficial(text)) {
+                    officialReply = null;
+                    boolean got = waitAndSpeakOfficial();
+                    if (got) {
+                        Log.i(TAG, "reply source: official");
+                        if (wasPlaying) music.resume();
+                        return;
+                    }
+                    Log.i(TAG, "official timeout, fallback to LLM");
+                }
                 String reply = askLLM(text);
                 Log.i(TAG, "reply: " + reply);
                 speak(reply);
