@@ -22,6 +22,9 @@ public class MusicPlayer {
     volatile int playSeq = 0;
     /** 起播后 5 秒还没声音就判定失败 */
     static final long SOUND_TIMEOUT_MS = 5000;
+    /** 预取好的下一首地址：服务端解析一首歌要十几秒，提前拿好才能无缝切歌 */
+    volatile String nextUrl = null;
+    volatile int nextUrlIndex = -1;
 
     public MusicPlayer(AudioManager am, String base, String token) {
         this.am = am; this.base = base; this.token = token;
@@ -31,8 +34,24 @@ public class MusicPlayer {
         stop();
         queue = songs;
         index = -1;
+        nextUrl = null;
+        nextUrlIndex = -1;
         active = true;
         next();
+    }
+
+    /** 后台预取指定序号歌曲的播放地址，切歌时直接命中，避免十几秒空白 */
+    void prefetch(final int i) {
+        if (i < 0 || i >= queue.size()) return;
+        final String[] nx = queue.get(i);
+        new Thread(new Runnable() { public void run() {
+            String u = fetchAudioUrl(nx[0], nx[1]);
+            if (u != null && u.length() > 0 && active) {
+                nextUrl = u;
+                nextUrlIndex = i;
+                Log.i(TAG, "prefetched [" + i + "] " + nx[0]);
+            }
+        }}, "music-prefetch").start();
     }
 
     public synchronized void next() {
@@ -51,9 +70,16 @@ public class MusicPlayer {
     void playCurrent() {
         String[] s = queue.get(index);
         Log.i(TAG, "play [" + index + "] " + s[1] + " - " + s[0]);
-        String url = fetchAudioUrl(s[0], s[1]);
+        String url;
+        if (nextUrlIndex == index && nextUrl != null) {
+            url = nextUrl; nextUrl = null; nextUrlIndex = -1;
+            Log.i(TAG, "url prefetched, instant start");
+        } else {
+            url = fetchAudioUrl(s[0], s[1]);
+        }
         if (url == null || url.length() == 0) { Log.e(TAG, "no url, skip"); next(); return; }
         final int seq = ++playSeq;
+        prefetch(index + 1);
         try {
             if (mp != null) { try { mp.release(); } catch (Exception ignored) {} mp = null; }
             mp = new MediaPlayer();
@@ -66,7 +92,7 @@ public class MusicPlayer {
                 public boolean onError(MediaPlayer m, int w, int e) { Log.e(TAG, "mp error " + w + "/" + e); next(); return true; }
             });
             mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-                public void onPrepared(MediaPlayer m) { m.start(); watchSound(seq); }
+                public void onPrepared(MediaPlayer m) { m.start(); watchSound(seq); watchProgress(seq); }
             });
             mp.prepareAsync();
         } catch (Exception e) { Log.e(TAG, "play", e); next(); }
@@ -93,8 +119,36 @@ public class MusicPlayer {
         }, "music-watch").start();
     }
 
-    String fetchAudioUrl(String song, String singer) {
-        try {
+    /**
+     * 进度看门狗：/stream_live 是实时转发流，没有 Content-Length，duration 恒为 0。
+     * MediaPlayer 播到流末尾时不一定回调 onCompletion（服务端不主动断流时尤其如此），
+     * 表现为「播完第一首就卡住，队列不再往下走」。
+     * 这里每秒看一次进度：位置连续 3 秒不动且已不在播放态，就认为本首结束，手动切下一首。
+     */
+    void watchProgress(final int seq) {
+        new Thread(new Runnable() { public void run() {
+            int lastPos = -1, stillCount = 0;
+            while (seq == playSeq && active) {
+                try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
+                if (seq != playSeq || !active) return;
+                MediaPlayer p = mp;
+                if (p == null) return;
+                int pos; boolean playing;
+                try { pos = p.getCurrentPosition(); playing = p.isPlaying(); }
+                catch (Exception e) { return; }
+                if (pos > 0 && pos == lastPos && !playing) {
+                    if (++stillCount >= 3) {
+                        Log.i(TAG, "track ended at " + pos + "ms, next");
+                        next();
+                        return;
+                    }
+                } else stillCount = 0;
+                lastPos = pos;
+            }
+        }}, "music-progress").start();
+    }
+
+    String fetchAudioUrl(String song, String singer) {        try {
             String u = base + "/stream_pcm?song=" + URLEncoder.encode(song, "UTF-8")
                     + "&singer=" + URLEncoder.encode(singer == null ? "" : singer, "UTF-8");
             HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
