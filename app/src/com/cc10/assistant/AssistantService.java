@@ -84,16 +84,15 @@ public class AssistantService extends Service {
     }
 
     /**
-     * 静音方式必须是「音量降到 1」而不是 0。
+     * 2026-12-01 实测修正：setStreamVolume(stream, 0, 0) 并 **不会** 给该流打 Muted 标记。
      *
-     * 原因：setStreamVolume(stream, 0) 会让 Android 给该流打上 Muted=true 标记，
-     * 之后即使把音量改回非 0，Muted 标记也不会自动清除。而天猫精灵的
-     * Key_AGUI_MMI_WAKEUP 判定「设备静音」读的正是这个标记，一旦为 true 就
-     * 拒绝唤醒并刷日志「设备禁止唤醒：开机向导没有跳过或协议没有签署或静音」。
+     *   STREAM_TTS index=0 时 dumpsys 输出仍是 "Muted: false"，
+     *   只有 setStreamMute()/ADJUST_MUTE 才会把标记置 true。
      *
-     * 音量 1（满量程 100）实际输出已接近无声，既压住精灵播报又不触发禁唤醒。
+     * 所以这里直接落到 0 —— 精灵播报真正无声，且 AudioManager.isStreamMute() == false，
+     * 不会踩「设备禁止唤醒」。助手自己的回复走 STREAM_ALARM（音量 80），完全不受影响。
      */
-    static final int SILENT_VOL = 1;
+    static int SILENT_VOL = 0;
 
     /** 这几条流必须保持非静音状态，否则精灵会判定设备静音 */
     static final int[] KEEP_UNMUTED = {
@@ -142,12 +141,19 @@ public class AssistantService extends Service {
         Thread t = new Thread(new Runnable() { public void run() {
             while (true) {
                 silenceStreams();
-                try { Thread.sleep(3000); } catch (Exception ignored) {}
+                try { Thread.sleep(MUTE_TICK_MS); } catch (Exception ignored) {}
             }
         }});
         t.setDaemon(true);
         t.start();
     }
+
+    /**
+     * 精灵每次播报前会自己把音量调回正常值。轮询周期直接决定漏音窗口：
+     * 3 秒 → 能听见小半句；120ms → 只有几毫秒的起音，基本无感。
+     * silenceStreams() 只在音量真的被改动时才写系统，空转成本极低。
+     */
+    static final long MUTE_TICK_MS = 120;
 
     void loadConfig() {
         try {
@@ -160,6 +166,9 @@ public class AssistantService extends Service {
                 cfg = new JSONObject(sb.toString());
             }
         } catch (Exception e) { Log.e(TAG, "cfg", e); }
+        // genie_volume：精灵那组音频流压到多少。0 = 彻底无声（实测不会打 Muted 标记，
+        // 不会触发禁唤醒）；若某天唤醒失效，把它改成 1 即可回滚，无需重新打包。
+        try { SILENT_VOL = Integer.parseInt(cfg.optString("genie_volume", "0")); } catch (Exception ignored) {}
     }
 
     String cfg(String k, String def) { return cfg.optString(k, def); }
@@ -637,16 +646,19 @@ public class AssistantService extends Service {
         if (t.contains("吗") || t.contains("为什么") || t.contains("怎么") || t.contains("什么")) return false;
         if (t.length() > 12) return false;
         return t.contains("停止") || t.contains("暂停") || t.contains("下一首") || t.contains("上一首")
-                || t.contains("继续播放") || t.contains("别唱了") || t.contains("关闭音乐") || t.contains("别放了");
+                || t.contains("继续") || t.contains("别唱了") || t.contains("关闭音乐") || t.contains("别放了");
     }
 
     void doControl(String t) {
         if (t.contains("下一首")) { music.next(); }
         else if (t.contains("上一首")) { music.prev(); }
-        else if (t.contains("继续播放")) { music.resume(); }
-        else if (t.contains("暂停")) { music.pause(); }
-        else { music.stop(); }
+        else if (t.contains("继续")) { music.resume(); say("继续播放。"); }
+        else if (t.contains("暂停")) { music.pause(); say("已暂停。"); }
+        else { music.stop(); say("已停止。"); }
     }
+
+    /** speak() 会抛异常，控制类指令不因为一次 TTS 失败就中断流程 */
+    void say(String s) { try { speak(s); } catch (Exception ignored) {} }
 
     boolean isMusic(String t) {
         // 排除「听」的常见非点歌用法，避免闲聊被误判

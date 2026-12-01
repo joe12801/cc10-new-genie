@@ -33,7 +33,11 @@ MT8167 把 **`STREAM_TTS`（genie 播报）和 `STREAM_MUSIC` 等的扬声器音
 - genie 组（TTS/MUSIC/NOTIFICATION/…）持续置 0 → genie 哑巴
 - `STREAM_ALARM` 置 80 → 助手回复正常响
 
-App 内 `startMuteLoop()` 每 3 秒重置 genie 组为 0（genie 会自行恢复音量），播放用 `MediaPlayer.setAudioStreamType(STREAM_ALARM)`。
+App 内 `startMuteLoop()` 每 **120ms** 重置 genie 组为 0（genie 每次播报前会自行把音量调回去，轮询周期就是漏音窗口），播放用 `MediaPlayer.setAudioStreamType(STREAM_ALARM)`。
+
+> 2026-12-01 补充实测：`setStreamVolume(stream, 0, 0)` **不会**给该流打 `Muted=true` 标记（dumpsys 里仍是 `Muted: false`），
+> 因此把 genie 组压到 0 不会触发「设备禁止唤醒」。之前误判为必须留 1，是当年用了 `setStreamMute()` 造成的。
+> 若某天唤醒异常，把 `config.json` 的 `genie_volume` 改成 1 即可回滚，无需重新打包。
 
 ## 目录
 
