@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>红果短剧 · 网页版</title>
+<script>
+/* 外观主题：必须在样式表之前同步执行，首帧即为正确主题（避免深色用户看到白屏闪烁）。
+   localStorage 键沿用项目既有 hg_ 前缀约定（hg_token / hg_user_token / hg_hevc）：hg_theme = auto | light | dark */
+(function () {
+  var mode = 'auto';
+  try { mode = localStorage.getItem('hg_theme') || 'auto'; } catch (e) {}
+  if (mode !== 'light' && mode !== 'dark') mode = 'auto';
+  var dark = mode === 'dark' || (mode === 'auto' && !(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches));
+  var de = document.documentElement;
+  de.setAttribute('data-theme', dark ? 'dark' : 'light');
+  de.setAttribute('data-theme-mode', mode);
+})();
+</script>
+<link rel="stylesheet" href="/style.css" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ctext y='26' font-size='26'%3E%F0%9F%8D%92%3C/text%3E%3C/svg%3E" />
+<link rel="manifest" href="/manifest.webmanifest" />
+<meta name="theme-color" id="metaThemeColor" content="#0b0d12" />
+<link rel="apple-touch-icon" href="/icons/icon-192.png" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="红果短剧" />
+</head>
+<body>
+<header class="topbar">
+  <div class="tb-main">
+    <div class="brand" id="brand">🍒 <span>红果短剧</span><small id="appVersion" class="ver" title="当前版本">v…</small></div>
+    <nav class="nav">
+      <button id="btnHome" class="navbtn active">首页</button>
+      <button id="btnRecommend" class="navbtn">🔥 推荐</button>
+      <button id="btnForYou" class="navbtn" title="基于你的观看历史推荐（跨设备同步）">✨ 猜你喜欢</button>
+    </nav>
+    <div class="searchbox">
+      <input id="q" type="search" placeholder="搜索剧名…" autocomplete="off" />
+      <button id="btnSearch" class="btn">搜索</button>
+    </div>
+    <div class="tbmenus" id="tbMenus">
+      <div class="mmhead"><span class="mmtitle">菜单</span><button id="btnMobileMenuClose" class="mmclose" type="button" aria-label="关闭菜单">✕</button></div>
+      <div class="tbmenu" id="menuTheme">
+        <button id="btnMenuTheme" class="menubtn" type="button" aria-haspopup="true" aria-expanded="false"><span id="themeIcon">🖥️</span>外观<span class="caret">▾</span></button>
+        <div class="menupanel hidden" data-title="外观">
+          <button class="menuitem themechoice menucheckbox" data-theme-mode="light" type="button"><span>☀️ 浅色</span></button>
+          <button class="menuitem themechoice menucheckbox" data-theme-mode="dark" type="button"><span>🌙 深色</span></button>
+          <button class="menuitem themechoice menucheckbox" data-theme-mode="auto" type="button"><span>🖥️ 跟随设备</span></button>
+        </div>
+      </div>
+      <div class="tbmenu" id="menuAccount">
+        <button id="btnMenuAccount" class="menubtn" type="button" aria-haspopup="true" aria-expanded="false">账号<span class="caret">▾</span></button>
+        <div class="menupanel hidden" data-title="账号">
+          <button id="btnAccount" class="menuitem" type="button" title="登录（多设备同步）">👤 登录</button>
+          <button id="btnRegister" class="menuitem" type="button" title="注册新账号">注册</button>
+          <button id="btnLogout" class="menuitem hidden" type="button" title="退出登录">退出</button>
+          <button id="btnAccessToken" class="menuitem hidden" type="button" title="设置站点访问口令">🔑 口令</button>
+        </div>
+      </div>
+      <div class="tbmenu" id="menuHistory">
+        <button id="btnMenuHistory" class="menubtn" type="button" aria-haspopup="true" aria-expanded="false">历史<span id="menuHistDot" class="dot hidden"></span><span class="caret">▾</span></button>
+        <div class="menupanel hidden" data-title="历史">
+          <button id="btnHistory" class="menuitem" type="button" title="在看：观看历史与续播">🕘 在看</button>
+          <button id="btnFavs" class="menuitem" type="button" title="我的收藏">☆ 收藏</button>
+          <button id="btnFollows" class="menuitem" type="button" title="追剧提醒">🔔 追剧<span id="followBadge" class="badge hidden"></span></button>
+        </div>
+      </div>
+      <div class="tbmenu" id="menuSource">
+        <button id="btnMenuSource" class="menubtn" type="button" aria-haspopup="true" aria-expanded="false">源<span class="caret">▾</span></button>
+        <div class="menupanel wide hidden" data-title="数据源">
+          <label class="menulabel" for="sourceSelect">目前数据源</label>
+          <select id="sourceSelect" class="select" title="目前使用的数据源（点击切换）"></select>
+          <button id="btnPlayRoute" class="menuitem playroute" type="button" title="第三方源优先直连源站，失败时自动回退本站代理；内置红果始终走本站（需服务端解密）">线路：直连优先</button>
+          <div class="menurow">
+            <button id="btnImport" class="menuitem" type="button" title="新增糖葫芦风格 JS 源">＋ 新增</button>
+            <button id="btnManage" class="menuitem" type="button" title="管理数据源：启用 / 日志 / 删除">⚙ 管理</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <button id="btnMobileMenu" class="mobilemenu-btn" type="button" aria-label="打开菜单" aria-controls="tbMenus" aria-expanded="false"><span class="mm-ico">☰</span><span class="mm-txt">菜单</span></button>
+  </div>
+</header>
+<div id="mobileMenuMask" class="mobile-menu-mask hidden"></div>
+
+<main id="main">
+  <div id="content">
+    <div id="banners" class="banners hidden">
+      <div id="healthBar" class="healthbar hidden"></div>
+      <div id="notice" class="notice hidden"></div>
+    </div>
+    <div id="chips" class="chips"></div>
+    <div id="grid" class="grid"></div>
+    <div class="morebar"><button id="btnMore" class="btn ghost hidden">加载更多</button></div>
+    <div id="sentinel" class="sentinel" aria-hidden="true"></div>
+    <div id="autoMore" class="automore hidden">正在加载更多…</div>
+    <div id="empty" class="empty hidden"></div>
+  </div>
+</main>
+
+<section id="detail" class="detail hidden">
+  <button id="btnBack" class="btn ghost back">← 返回</button>
+  <div class="detail-head">
+    <img id="dCover" class="dcover" alt="" referrerpolicy="no-referrer" />
+    <div class="dinfo">
+      <h2 id="dTitle"></h2>
+      <div id="dMeta" class="dmeta"></div>
+      <div id="dTags" class="dtags hidden"></div>
+      <p id="dDesc" class="ddesc"></p>
+      <div id="dActions" class="dacts">
+        <button id="dFav" class="btn ghost mini">☆ 收藏</button>
+        <button id="dFollow" class="btn ghost mini">🔔 追更</button>
+      </div>
+    </div>
+  </div>
+  <div id="dResume" class="resume hidden"></div>
+  <div id="dSeasons" class="seasons hidden"></div>
+  <div id="dLines" class="lines"></div>
+  <h3 class="ep-head">选集</h3>
+  <div id="dEps" class="eps"></div>
+</section>
+
+<div id="player" class="player hidden">
+  <div class="player-inner">
+    <div class="player-bar">
+      <span id="pTitle" class="ptitle"></span>
+      <div class="pactions">
+        <span id="resBadge" class="resbadge hidden" title="当前播放分辨率"></span>
+        <button id="btnRate" class="btn ghost" title="播放倍速（点击切换，快捷键 , 减速 / . 加速；会记住你的选择）">1.0×</button>
+        <button id="btnAutoNext" class="btn ghost" aria-pressed="true" title="自动连播：开启时一集播完自动接下一集，关闭后播完停在当前集（会记住你的选择）">连播 开</button>
+        <div class="qwrap">
+          <button id="btnQuality" class="btn ghost" title="清晰度 / 当前分辨率">清晰度 自动</button>
+          <div id="qualityMenu" class="qmenu hidden"></div>
+        </div>
+        <button id="btnFull" class="btn ghost" title="全屏（快捷键 F）">全屏</button>
+        <button id="btnNext" class="btn ghost" title="下一集（快捷键 N）">下一集</button>
+        <button id="btnClosePlayer" class="btn ghost" title="关闭播放器（快捷键 Esc 退出全屏）">关闭 ✕</button>
+      </div>
+    </div>
+    <video id="video" controls playsinline preload="metadata"></video>
+    <div id="playerError" class="player-error hidden">
+      <span id="playerErrorText"></span>
+      <button id="btnPlayerRetry" class="btn ghost mini" type="button">重试</button>
+      <button id="btnPlayerSwitch" class="btn mini" type="button">换数据源</button>
+      <button id="btnPlayerFallback" class="btn mini hidden" type="button"></button>
+    </div>
+    <div class="phint">空格 播放/暂停 · ←/→ 快退/快进 5s · ↑/↓ 音量 · M 静音 · F 全屏 · , / . 倍速 · N 下一集</div>
+  </div>
+</div>
+
+<div id="importModal" class="modal hidden">
+  <div class="modal-box">
+    <h3>导入数据源（糖葫芦 / CatPawOpen 风格）</h3>
+    <p class="hint">粘贴单个 .js 源码，或填写可直链下载的 URL。脚本需含 spider 对象与 id/name 元信息，接口约定与糖葫芦一致（home / category / detail / search / play）。</p>
+    <label class="lbl">源地址 URL（可选）</label>
+    <input id="impUrl" class="input" placeholder="https://…/xxx.js" />
+    <label class="lbl">源源码（URL 为空时使用）</label>
+    <textarea id="impCode" class="input code" rows="10" placeholder="var spider = { id: '...', name: '...', ... }"></textarea>
+    <div class="modal-actions">
+      <button id="btnImpCancel" class="btn ghost">取消</button>
+      <button id="btnImpOk" class="btn">导入</button>
+    </div>
+    <div id="impMsg" class="impmsg"></div>
+  </div>
+</div>
+
+<div id="manageModal" class="modal hidden">
+  <div class="modal-box wide">
+    <h3>数据源管理</h3>
+    <p class="hint">内置源随镜像发布，不可删除；导入的 JS 源存放在数据卷 <code>/app/data/sources</code> 里，重建容器不丢。内置源和 URL 导入源会自动检查上游更新，更新失败会保留旧版本。</p>
+    <div id="srcList" class="srclist"></div>
+    <div class="modal-actions">
+      <button id="btnCheckUpdates" class="btn ghost">检查源更新</button>
+      <button id="btnManageClose" class="btn ghost">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div id="histModal" class="modal hidden">
+  <div class="modal-box wide">
+    <h3>观看历史</h3>
+    <p class="hint">未登录时保存在本浏览器，登录后同步到账号（多设备续播）。点条目即可从上次的位置续播。</p>
+    <div id="histList" class="histlist"></div>
+    <div class="modal-actions">
+      <button id="btnHistClear" class="btn ghost danger">清空历史</button>
+      <button id="btnHistClose" class="btn ghost">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div id="authModal" class="modal hidden">
+  <div class="modal-box narrow">
+    <h3 id="authTitle">登录</h3>
+    <div class="authtabs">
+      <button id="tabLogin" class="navbtn active">登录</button>
+      <button id="tabRegister" class="navbtn">注册</button>
+    </div>
+    <p class="hint">账号数据（观看历史、收藏、追剧）保存在服务端 SQLite，多设备登录后自动同步。</p>
+    <label class="lbl">用户名</label>
+    <input id="authUser" class="input" maxlength="20" autocomplete="username" placeholder="3–20 位中文、字母、数字或下划线" />
+    <label class="lbl">密码</label>
+    <input id="authPass" class="input" type="password" maxlength="64" autocomplete="current-password" placeholder="至少 6 位" />
+    <div class="modal-actions">
+      <button id="btnAuthCancel" class="btn ghost">取消</button>
+      <button id="btnAuthOk" class="btn">登录</button>
+    </div>
+    <div id="authMsg" class="impmsg"></div>
+  </div>
+</div>
+
+<div id="gateModal" class="modal hidden">
+  <div class="modal-box narrow">
+    <h3>需要访问口令</h3>
+    <p class="hint" id="gateHint">这个站点设置了访问口令（部署时的 TOKEN 环境变量）。填一次就会记住，之后自动带上。</p>
+    <label class="lbl">访问口令</label>
+    <input id="gateInput" class="input" type="password" maxlength="200" autocomplete="off" placeholder="部署者设置的 TOKEN 值" />
+    <div class="modal-actions">
+      <button id="btnGateClear" class="btn ghost danger hidden" type="button">清除已存口令</button>
+      <button id="btnGateCancel" class="btn ghost" type="button">稍后</button>
+      <button id="btnGateOk" class="btn" type="button">确定</button>
+    </div>
+    <div id="gateMsg" class="impmsg"></div>
+  </div>
+</div>
+
+<div id="favModal" class="modal hidden">
+  <div class="modal-box wide">
+    <h3>我的收藏</h3>
+    <p class="hint">收藏保存在服务端，换设备登录后依然在。</p>
+    <div id="favList" class="histlist"></div>
+    <div class="modal-actions"><button id="btnFavClose" class="btn ghost">关闭</button></div>
+  </div>
+</div>
+
+<div id="followModal" class="modal hidden">
+  <div class="modal-box wide">
+    <h3>追剧提醒</h3>
+    <p class="hint">追更的剧集有新集时会在这里提示（打开页面和每隔 10 分钟自动检查）。</p>
+    <div id="followList" class="histlist"></div>
+    <div class="modal-actions">
+      <button id="btnFollowCheck" class="btn ghost">立即检查更新</button>
+      <button id="btnFollowClose" class="btn ghost">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="/vendor/hls.light.min.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

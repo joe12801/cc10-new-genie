@@ -1,0 +1,821 @@
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import crypto from "node:crypto";
+import zlib from "node:zlib";
+import axios from "axios";
+import { fail } from "./errors.mjs";
+import { createOfficial, dataDir } from "./official.mjs";
+import { createDeviceStore } from "./device.mjs";
+import { withTimeout } from "./util.mjs";
+import {
+  acquire,
+  breakerSeconds,
+  breakerState,
+  breakerSummary,
+  createBreaker,
+  releaseProbe,
+  reportOk,
+  reportReject,
+} from "./breaker.mjs";
+
+// ---- vendored 源加载（A1：显式依赖注入 + 导出白名单） ----
+// server/vendor/hongguo.cjs 与 drpys 上游逐字节一致，不在这里改源本体；
+// 加载点收敛成一处 loadVendor()，避免「谁都能往 vm 里塞东西」。
+// 依赖只给真正需要的：node:crypto / node:zlib 与一个关掉代理的 axios 实例。
+// 导出只暴露本服务实际调用的成员，新增调用必须先加进 VENDOR_EXPORTS，否则加载即失败。
+const VENDOR_FILE = new URL("./vendor/hongguo.cjs", import.meta.url);
+// 本地补丁：不属于上游源本体，追加到同一 vm 作用域内执行（详见 patch 文件头注释）。
+// 好处是 vendor 源保持与上游逐字节一致，升级上游时只需替换 hongguo.cjs 这一个文件。
+const VENDOR_PATCHES = [
+  new URL("./vendor/hongguo.series.patch.js", import.meta.url),
+  new URL("./vendor/hongguo.cenc.patch.js", import.meta.url),
+];
+
+const VENDOR_EXPORTS = [
+  "categoryPage",
+  "categoryData",
+  "itemToCard",
+  "appSearchPage",
+  "appSeriesSeasons",
+  "appSeriesDetail",
+  "APP_DEVICE",
+  "websiteSearch",
+  "routerData",
+  "resolveStream",
+  "webPlayStream",
+  "webSeriesVidList",
+  "prepareHeader",
+  "remoteRange",
+  "decryptPartial",
+  "streamCache",
+  "videoInfoCache",
+  "pageCache",
+  "appSearchCache",
+  "rankPageRich",
+  "rule",
+  "CATEGORIES",
+  "CATEGORY_CONFIG",
+  "FILTERS",
+  "channelStats",
+  "registerPlaybackDevice",
+  "deriveContentKey",
+  "cencInspect",
+];
+
+export function loadVendor() {
+  const source = fs.readFileSync(VENDOR_FILE, "utf8");
+  const patchSource = VENDOR_PATCHES.map((file) => fs.readFileSync(file, "utf8")).join("\n");
+  const context = vm.createContext({
+    require: (name) => {
+      if (name === "node:crypto") return crypto;
+      if (name === "node:zlib") return zlib;
+      throw new Error("Unsupported module: " + name);
+    },
+    Buffer,
+    URL,
+    URLSearchParams,
+    log: () => {},
+    setResult: (value) => value,
+    // proxy:false 是关键：宿主机配了 HTTP(S)_PROXY 时 axios 默认会走代理，
+    // 上游是字节系 CDN，经代理只会拿到 403 / 空正文，表现成「播放源不可用」。
+    axios: axios.create({
+      timeout: 30000,
+      maxContentLength: 16 * 1024 * 1024,
+      maxBodyLength: 1024 * 1024,
+      proxy: false,
+    }),
+  });
+  vm.runInContext(
+    source + "\n" + patchSource + "\nthis.api = {" + VENDOR_EXPORTS.join(", ") + "};",
+    context,
+    { timeout: 5000 }
+  );
+  const loaded = context.api || {};
+  // 上游文件被替换/改名时立刻失败，而不是等到某个接口调用点抛 "xxx is not a function"。
+  const missing = VENDOR_EXPORTS.filter((name) => loaded[name] === undefined);
+  if (missing.length) throw new Error("vendor 导出缺失：" + missing.join(", "));
+  console.log(
+    JSON.stringify({
+      event: "vendor_loaded",
+      file: "server/vendor/hongguo.cjs",
+      bytes: Buffer.byteLength(source),
+      sha256_12: crypto.createHash("sha256").update(source).digest("hex").slice(0, 12),
+      patch_bytes: Buffer.byteLength(patchSource),
+      exports: VENDOR_EXPORTS.length,
+    })
+  );
+  return loaded;
+}
+
+const api = loadVendor();
+// 自测（server/selftest.mjs）直接复用这一份已加载的 vendor 上下文，不重复起 vm。
+export const vendor = api;
+
+// CENC 能力守卫（provider 层错误码映射）：把 cencInspect 的“不支持”结论翻译成本服务的业务码
+// CENC_UNSUPPORTED（见 errors.mjs，502）。供官方通道与自测复用；文案与 vendor 补丁保持一致。
+const CENC_UNSUPPORTED_MESSAGE = "该剧加密格式暂不支持，请切换其他源";
+export function assertCencSupported(buffer) {
+  const info = api.cencInspect(buffer);
+  if (!info.supported) throw fail("CENC_UNSUPPORTED", CENC_UNSUPPORTED_MESSAGE);
+  return info;
+}
+// 官方播放模型（多档 HEVC）：设备身份注册与内容密钥派生都复用 vendor 里已验证的实现。
+const devices = createDeviceStore({
+  file: path.join(dataDir(), "device.json"),
+  envId: process.env.HONGGUO_DEVICE_ID,
+  envIid: process.env.HONGGUO_INSTALL_ID,
+  register: () => api.registerPlaybackDevice(),
+});
+
+const official = createOfficial({
+  devices,
+  register: () => api.registerPlaybackDevice(),
+  deriveContentKey: (value) => api.deriveContentKey(value),
+});
+// ---- App 签名通道的设备身份（风控绕行） ----
+// 上游网关对「签名请求」的风控是静默的：设备身份被判定为批量/公开身份时，
+// 直接回 HTTP 200 + 0 字节正文（既不是 4xx，也没有业务错误码），
+// 于是 appSearchPage 只能报 "App search failed: 200"。
+// 公开 GPL 源里写死的 device_id/iid 早已人人可用、被批量拉黑，
+// 必须向 device_register 领一对新身份；同一身份用久了也会失效，故设 TTL + 空正文时换新。
+// 身份仓库与播放通道共用同一个 store，轮换节流、持久化、env 钉死都由 device.mjs 负责。
+const APP_IDENTITY_MAX_AGE = 6 * 60 * 60 * 1000;
+const APP_EMPTY_BODY = /App search failed: 200\b/;
+
+// vendor 的 appSearchParams 每次调用都会展开 APP_DEVICE，所以每次搜索前把身份写进去。
+function useAppIdentity(identity) {
+  api.APP_DEVICE.device_id = String(identity.device_id);
+  api.APP_DEVICE.iid = String(identity.iid);
+}
+
+async function appSearch(keyword, page) {
+  useAppIdentity(await devices.get({ maxAgeMs: APP_IDENTITY_MAX_AGE }));
+  try {
+    return await api.appSearchPage(keyword, 11, page, 20);
+  } catch (error) {
+    if (!APP_EMPTY_BODY.test(String(error && error.message))) throw error;
+    // 空正文 = 身份被风控：换一对身份重试一次，仍空就把错误抛给上层走别的通道。
+    const result = await devices.rotate("search-risk");
+    if (result.rotated && result.identity) useAppIdentity(result.identity);
+    else useAppIdentity(await devices.get({ maxAgeMs: APP_IDENTITY_MAX_AGE }));
+    return api.appSearchPage(keyword, 11, page, 20);
+  }
+}
+
+
+// ---- 官方季表：多季剧的季列表（seriesSeasons 通道） ----
+// 与 App 搜索共用同一设备身份；身份被风控（200 空正文）时同样换身份重试一次。
+// 上游 plan/v 一次可返回整部剧的全部季（实测 1–6 季，含「待上线」季），
+// 故这里加重结果缓存，避免每次打开详情都打一次签名接口。
+const SERIES_TTL = 10 * 60 * 1000;
+// 单季剧/非系列作品会被上游明确拒绝（SERIES_REJECTED），这类结论短期不会变；
+// 缓存一个较短 TTL 的空结果，避免每次打开详情都白打一次签名接口（占多数剧集）。
+const SERIES_NEGATIVE_TTL = 5 * 60 * 1000;
+const SERIES_NEGATIVE_CODES = /SERIES_REJECTED|INVALID_SERIES_ID|INVALID_SERIES_CURSOR/;
+const seriesCache = new Map();
+const seriesPending = new Map();
+
+async function seriesSeasons(rawId) {
+  const id = String(rawId == null ? "" : rawId).replace(/^hongguo:/, "");
+  if (!/^[1-9]\d{9,29}$/.test(id)) throw fail("BAD_INPUT", "剧集 id 无效");
+  const cached = seriesCache.get(id);
+  if (cached && Date.now() - cached.at < (cached.ttl || SERIES_TTL)) return cached.value;
+  if (seriesPending.has(id)) return seriesPending.get(id);
+  const task = (async () => {
+    useAppIdentity(await devices.get({ maxAgeMs: APP_IDENTITY_MAX_AGE }));
+    let list;
+    try {
+      ({ list } = await api.appSeriesSeasons(id));
+    } catch (error) {
+      const message = String((error && error.message) || "");
+      if (!APP_EMPTY_BODY.test(message)) {
+        if (SERIES_NEGATIVE_CODES.test(message)) {
+          seriesCache.set(id, { at: Date.now(), value: [], ttl: SERIES_NEGATIVE_TTL });
+          while (seriesCache.size > 200) seriesCache.delete(seriesCache.keys().next().value);
+        }
+        throw error;
+      }
+      const result = await devices.rotate("series-risk");
+      if (result.rotated && result.identity) useAppIdentity(result.identity);
+      else useAppIdentity(await devices.get({ maxAgeMs: APP_IDENTITY_MAX_AGE }));
+      ({ list } = await api.appSeriesSeasons(id));
+    }
+    const value = Array.isArray(list) ? list : [];
+    seriesCache.set(id, { at: Date.now(), value });
+    while (seriesCache.size > 200) seriesCache.delete(seriesCache.keys().next().value);
+    return value;
+  })().finally(() => seriesPending.delete(id));
+  seriesPending.set(id, task);
+  return task;
+}
+
+// ---- 官网公开播放 id 映射（2026-12）----
+// 官网 fallback-play-info 只认不透明的 v1_ item_id（传纯数字 vid 一律 400 public_fallback_unavailable）。
+// 官网详情页只公开前 accessible_episode_cnt 集（实测 5 集）的 v1_ id，因此这里按「纯数字分集 id -> v1 id」
+// 建缓存，让前几集优先走官网 360P 明文通道；第 6 集起官网不公开，仍回落到 App/官方通道。
+const WEB_EP_TTL = 30 * 60 * 1000;
+const webEpisodeIds = new Map(); // 纯数字分集 id -> { vid, seriesId, number, at }
+const webSeriesCache = new Map(); // seriesId -> { vidList, at }
+async function rememberWebEpisodes(seriesId, episodes) {
+  try {
+    const key = String(seriesId);
+    let rec = webSeriesCache.get(key);
+    if (!rec || Date.now() - rec.at > WEB_EP_TTL) {
+      const info = await api.webSeriesVidList(key);
+      rec = { vidList: info.vidList, at: Date.now() };
+      webSeriesCache.set(key, rec);
+      while (webSeriesCache.size > 200) webSeriesCache.delete(webSeriesCache.keys().next().value);
+    }
+    rec.vidList.forEach((vid, index) => {
+      const ep = episodes[index];
+      if (ep && ep.id) webEpisodeIds.set(String(ep.id), { vid, seriesId: key, number: index + 1, at: Date.now() });
+    });
+    while (webEpisodeIds.size > 1000) webEpisodeIds.delete(webEpisodeIds.keys().next().value);
+    return rec.vidList.length;
+  } catch {
+    return 0;
+  }
+}
+async function webStreamForEpisode(id) {
+  const rec = webEpisodeIds.get(String(id));
+  if (!rec || !rec.vid) return null;
+  try {
+    const stream = await api.webPlayStream(rec.vid);
+    stream.channel = stream.channel || "web";
+    const prepared = await api.prepareHeader(stream);
+    return { stream, prepared };
+  } catch {
+    // 映射里的 v1 id 可能已随官网改版失效：重取该剧前 N 集再试一次，仍失败则交回原通道。
+    try {
+      const info = await api.webSeriesVidList(rec.seriesId);
+      webSeriesCache.set(rec.seriesId, { vidList: info.vidList, at: Date.now() });
+      const vid = info.vidList[(rec.number || 1) - 1];
+      if (!vid) return null;
+      const stream = await api.webPlayStream(vid);
+      stream.channel = stream.channel || "web";
+      const prepared = await api.prepareHeader(stream);
+      webEpisodeIds.set(String(id), { vid, seriesId: rec.seriesId, number: rec.number, at: Date.now() });
+      return { stream, prepared };
+    } catch {
+      return null;
+    }
+  }
+}
+
+// ---- App 完整分集列表（官网匿名态只公开前 5 集后，改读 App 签名 video_detail） ----
+// 官网 /detail 的 vid_list 2026-11 起只剩 accessible_episode_cnt 条（实测 5 条）且 ID 是不透明的
+// v1_ 字符串；App 的 /novel/player/video_detail/v1/ 仍返回完整分集（纯数字 vid），
+// 因此详情以 App 通道优先，官网仅作兜底。设备身份与 App 搜索/季表共用，空正文时轮换一次。
+const APP_DETAIL_EMPTY = /App detail failed: 200\b/;
+const DETAIL_TTL = 10 * 60 * 1000;
+const detailCache = new Map();
+const detailPending = new Map();
+async function appSeriesDetail(rawId) {
+  const id = String(rawId == null ? "" : rawId).replace(/^hongguo:/, "");
+  if (!/^[1-9]\d{9,29}$/.test(id)) throw fail("BAD_INPUT", "剧集 id 无效");
+  const cached = detailCache.get(id);
+  if (cached && Date.now() - cached.at < DETAIL_TTL) return cached.value;
+  if (detailPending.has(id)) return detailPending.get(id);
+  const task = (async () => {
+    useAppIdentity(await devices.get({ maxAgeMs: APP_IDENTITY_MAX_AGE }));
+    const identity = () => ({ ...api.APP_DEVICE, cdid: crypto.randomUUID() });
+    let value;
+    // 刚注册/轮换的匿名身份偶尔仍被视频接口判为空正文，等一小会儿再换身份重试；
+    // 直接回落官网会只剩前几集，所以这里多给最多 3 次机会（退避 250ms / 600ms）。
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        value = await api.appSeriesDetail(id, identity());
+        break;
+      } catch (error) {
+        if (!APP_DETAIL_EMPTY.test(String((error && error.message) || "")) || attempt >= 2) throw error;
+        const result = await devices.rotate("detail-risk");
+        if (result.rotated && result.identity) useAppIdentity(result.identity);
+        else useAppIdentity(await devices.get({ maxAgeMs: APP_IDENTITY_MAX_AGE }));
+        await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 250 : 600));
+      }
+    }
+    detailCache.set(id, { at: Date.now(), value });
+    while (detailCache.size > 200) detailCache.delete(detailCache.keys().next().value);
+    return value;
+  })().finally(() => detailPending.delete(id));
+  detailPending.set(id, task);
+  return task;
+}
+
+const SITE = "https://hongguoduanju.com";
+const card = (row) => ({
+  id: String(row.url),
+  title: row.title,
+  cover: row.img || "",
+  description: row.content || "",
+  badge: row.desc || "",
+  tags: row.tname || "",
+});
+const cards = (rows) =>
+  Array.from(rows)
+    .filter((r) => /^\d+$/.test(String(r.url)) && r.title)
+    .map(card);
+
+// ---- 推荐页数据源：红果四条榜单（真实评分） ----
+const RANK_ROUTES = ["hot-drama", "hot-real-drama", "hot-comic-drama", "hot-ai-drama"];
+const RECOMMEND_POOL_PAGES = 5; // 每条榜抓 5 页（每页 20 条）
+const RECOMMEND_TTL = 10 * 60 * 1000;
+let recommendPool = null;
+let recommendPoolAt = 0;
+let recommendPoolPending = null;
+
+const rankCard = (row) => ({
+  id: String(row.url || ""),
+  title: String(row.title || ""),
+  cover: row.img || "",
+  remarks: row.desc || "",
+  description: row.content || "",
+  tags: row.tname || "",
+  score: Number(row.score) || 0,
+  heat: row.heat || "",
+  bang: row.bang || "",
+  rank: Number(row.rank) || 0,
+});
+
+// 并发抓四条榜的全部分页，按 seriesId 去重、按真实评分降序（同分比热度）。
+// 单页失败只丢该页，不让整批推荐失败。
+async function buildRecommendPool() {
+  const jobs = [];
+  for (const route of RANK_ROUTES)
+    for (let page = 1; page <= RECOMMEND_POOL_PAGES; page += 1) jobs.push([route, page]);
+  const rows = [];
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < jobs.length) {
+      const [route, page] = jobs[cursor++];
+      try {
+        const data = await withTimeout(api.rankPageRich(route, page), 20000, "榜单页超时");
+        for (const item of data.list) rows.push(item);
+      } catch {
+        /* 单页失败/超时忽略 */
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: 3 }, worker));
+  const seen = new Map();
+  for (const row of rows) {
+    const key = String(row.url || "");
+    if (!key) continue;
+    const prev = seen.get(key);
+    if (!prev || row.score > prev.score || (row.score === prev.score && row.heatValue > prev.heatValue))
+      seen.set(key, row);
+  }
+  const list = Array.from(seen.values())
+    .sort((a, b) => b.score - a.score || b.heatValue - a.heatValue || a.rank - b.rank)
+    .map(rankCard);
+  if (!list.length) throw new Error("推荐榜单暂不可用");
+  return list;
+}
+
+export const provider = {
+  async home(page = 1) {
+    const data = await api.categoryPage("tab=1&sort_type=1", page);
+    const pageData =
+      data?.loaderData?.category_page || data?.loaderData?.["category_$"];
+    if (!Array.isArray(pageData?.recommendList))
+      throw new Error("首页数据结构已变化");
+    return {
+      items: cards(pageData.recommendList.map(api.itemToCard)),
+      page,
+      // 官网 loaderData 自带真实分页（实测 page=5 时 totalPages=34），交给 catalog 判定 hasMore
+      pageCount: Number(pageData?.pagination?.totalPages) || 0,
+      classes: api.CATEGORIES.map((entry) => ({
+        id: String(entry.type_id),
+        name: String(entry.type_name || entry.type_id),
+      })),
+      filters: api.FILTERS,
+    };
+  },
+  async category(typeId, page = 1, filters = {}) {
+    const id = String(typeId || "short");
+    const config = api.CATEGORY_CONFIG[id] || api.CATEGORY_CONFIG.short;
+    if (!config) throw new Error("未知分类");
+    if (config.kind === "category") {
+      const query = new URLSearchParams(config.query || "");
+      for (const [key, value] of Object.entries(filters || {})) {
+        if (value === undefined || value === null || value === "") continue;
+        query.set(key, String(value));
+      }
+      const data = await api.categoryPage(query.toString(), page);
+      const pageData =
+        data?.loaderData?.category_page || data?.loaderData?.["category_$"];
+      const rows = pageData?.recommendList || pageData?.categoryData?.recommendList;
+      if (!Array.isArray(rows)) throw new Error("分类数据结构已变化");
+      const pagination = pageData?.pagination || {};
+      const totalPages = Number(pagination.totalPages) || 0;
+      return {
+        items: cards(rows.map(api.itemToCard)),
+        page,
+        pageCount: totalPages,
+        hasMore: totalPages ? page < totalPages : false,
+      };
+    }
+    const rows = await api.rule["一级"](id, page, {}, filters || {});
+    const items = cards(Array.isArray(rows) ? rows : []);
+    // 该通道不返回分页信息：pageCount=0 让 catalog 走「满页 + 新 id」规则，禁止用条数猜 hasMore
+    return { items, page, pageCount: 0 };
+  },
+  // 官网 /api/search/result 是搜索页自身的 CSR 数据源：只校验 UA，既不走 App 签名，
+  // 也不依赖 SSR（搜索页已被 sdk-glue 反爬壳换成 CSR）。App 签名接口与 SSR 解析降为兜底。
+  async search(keyword, page = 1) {
+    let webError = null;
+    try {
+      const result = await api.websiteSearch(keyword, page);
+      // 200 + searchList 是权威结果：非空就直接返回，不让别的通道给出不一致答案。
+      // 但「官网索引为空」只代表官网没收录——App 目录比官网大，
+      // 所以空结果再问一次 App 通道（这正是签名通道存在的价值）。
+      if (result.list.length)
+        return {
+          items: cards(result.list),
+          page: result.page || page,
+          pageCount: Number(result.totalPages) || 0,
+          hasMore: Boolean(result.hasMore),
+          total: result.total || 0,
+          channel: "web",
+        };
+    } catch (error) {
+      webError = error;
+    }
+    try {
+      const result = await appSearch(keyword, page);
+      if (result.list.length)
+        return { items: cards(result.list), page, channel: "app" };
+    } catch {
+      /* App 签名接口被风控时继续走 SSR 兜底 */
+    }
+    try {
+      const data = await api.routerData(
+        `${SITE}/search/${encodeURIComponent(keyword)}?page=${page}`
+      );
+      const pageData =
+        data?.loaderData?.["search_(keyword)/page"] ||
+        data?.loaderData?.search_page;
+      if (Array.isArray(pageData?.searchList))
+        return { items: cards(pageData.searchList.map(api.itemToCard)), page, channel: "ssr" };
+    } catch {
+      /* 搜索页已 CSR 化，SSR 兜底通常不可用 */
+    }
+    throw new Error(
+      `红果搜索暂不可用：${(webError && webError.message) || "所有通道均失败"}`
+    );
+  },
+  // 官方季表（多季选择）：失败由调用方按「无季信息」处理，不影响详情主流程。
+  seriesSeasons,
+
+  async detail(id) {
+    // App 通道优先：完整分集、纯数字 vid（可直接被官方播放通道使用）。
+    let appDetail = null;
+    let appError = null;
+    try {
+      appDetail = await appSeriesDetail(String(id));
+    } catch (error) {
+      appError = error;
+    }
+    if (appDetail && Array.isArray(appDetail.episodes) && appDetail.episodes.length) {
+      const episodes = appDetail.episodes.map((ep, index) => ({
+        id: String(ep.id),
+        title: ep.title || `第 ${index + 1} 集`,
+        number: Number(ep.number) || index + 1,
+      }));
+      if (episodes.some((e) => !e.id) || new Set(episodes.map((e) => e.id)).size !== episodes.length)
+        throw new Error("分集数据异常");
+      // 顺手记录官网公开的前 N 集 v1_ 播放 id（失败不影响详情返回）。
+      await rememberWebEpisodes(String(id), episodes);
+      const total = Number(appDetail.episode_count) || episodes.length;
+      return {
+        id: String(id),
+        title: appDetail.title || "",
+        cover: appDetail.cover || "",
+        description: appDetail.description || "",
+        badge: total ? `全${total}集` : "",
+        tags: "",
+        episodes,
+      };
+    }
+    // 官网兜底：匿名态通常只有前 5 集，且 id 为不透明的 v1_ 字符串。
+    const data = await api.routerData(`${SITE}/detail?series_id=${id}`);
+    const series = data?.loaderData?.detail_page?.seriesDetail;
+    if (!series || !Array.isArray(series.vid_list) || !series.vid_list.length) {
+      if (appError) throw new Error(`分集数据异常：${String((appError && appError.message) || appError)}`);
+      throw new Error("剧集不存在或分集暂不可用");
+    }
+    const episodes = Array.from(series.vid_list, (vid, index) => ({
+      id: String(vid),
+      title: `第 ${index + 1} 集`,
+      number: index + 1,
+    }));
+    if (episodes.some((e) => !e.id) || new Set(episodes.map((e) => e.id)).size !== episodes.length)
+      throw new Error("分集数据异常");
+    return { ...card(api.itemToCard(series)), id, episodes };
+  },
+  async recommendPool() {
+    if (recommendPool && Date.now() - recommendPoolAt < RECOMMEND_TTL) return recommendPool;
+    if (!recommendPoolPending) {
+      recommendPoolPending = buildRecommendPool()
+        .then((list) => {
+          recommendPool = list;
+          recommendPoolAt = Date.now();
+          recommendPoolPending = null;
+          return list;
+        })
+        .catch((error) => {
+          recommendPoolPending = null;
+          throw error;
+        });
+    }
+    return recommendPoolPending;
+  },
+  // 取流：quality = auto | 1080p | 720p | 540p | 480p | 360p | compat
+  // 官方 App 通道优先（真实多档、HEVC + CENC）；失败或显式 compat 时回落官网明文 360P（H.264）。
+  async stream(id, { fresh = false, quality = "auto", track = true } = {}) {
+    const wanted = String(quality || "auto").toLowerCase();
+    if (fresh) {
+      api.streamCache.delete(`${id}|auto`);
+      api.videoInfoCache.delete(id);
+    }
+    if (wanted !== "compat") {
+      const waitOfficial = acquire(BREAKERS.official);
+      if (waitOfficial) {
+        // 冷却期不再打官方通道：以前每次播放都要先等满 12s 模型超时才回落 360P。
+        METRICS.officialSkipped += 1;
+      } else {
+        try {
+          const picked = await official.stream(id, wanted);
+          const prepared = await api.prepareHeader(picked.stream);
+          reportOk(BREAKERS.official);
+          return {
+            total: prepared.total,
+            channel: "official",
+            quality: picked.tier.key,
+            codec: picked.tier.codec,
+            chunk: async (start, end) =>
+              api.decryptPartial(
+                (await api.remoteRange(picked.stream, start, end)).data,
+                start,
+                picked.stream.key,
+                prepared
+              ),
+          };
+        } catch (error) {
+          // 加密方案不支持是“确定的格式结论”，不是上游抖动：直接透出 CENC_UNSUPPORTED（502），
+          // 不要静默回落成 360P / 花屏，让用户看到明确文案。
+          if (error && error.code === "CENC_UNSUPPORTED") {
+            releaseProbe(BREAKERS.official); // 确定结论也要释放半开探测，别让熔断卡在 probe 状态
+            throw error;
+          }
+          // 高清通道失败只降级（360P 兜底通常仍可用），但要按同一套判据喂官方通道熔断：
+          // 被风控时连续失败到阈值就拉闸，之后一段时间直接走 360P，不再白等模型超时。
+          const message = String((error && error.message) || error).slice(0, 300);
+          METRICS.officialFails += 1;
+          METRICS.lastOfficialError = message;
+          METRICS.lastOfficialErrorAt = Date.now();
+          if (isUpstreamRejection(message)) reportReject(BREAKERS.official, message);
+          else releaseProbe(BREAKERS.official);
+        }
+      }
+    }
+    const waitCompat = acquire(BREAKERS.compat);
+    if (waitCompat) {
+      METRICS.cooldownHits += 1;
+      throw cooldownError(waitCompat);
+    }
+    if (track) METRICS.attempts += 1;
+    // 上游 CDN 偶发 DNS/TLS 抖动（getaddrinfo EAI_AGAIN、socket hang up 等），
+    // 这类错误跟身份/风控无关，立刻重试一次就能救回来，没必要把 502 抛给播放器。
+    const resolve = async () => {
+      // 前 N 集有官网公开 v1_ 播放 id 时优先走官网明文 360P 通道（最稳的一条链路）。
+      const direct = await webStreamForEpisode(id);
+      if (direct) return direct;
+      const stream = await api.resolveStream(id, "auto");
+      const prepared = await api.prepareHeader(stream);
+      return { stream, prepared };
+    };
+    try {
+      let resolved;
+      try {
+        resolved = await resolve();
+      } catch (error) {
+        if (!isTransientNetworkError(error)) throw error;
+        METRICS.retries += 1;
+        resolved = await resolve();
+      }
+      const { stream, prepared } = resolved;
+      reportOk(BREAKERS.compat);
+      return {
+        total: prepared.total,
+        channel: stream.channel || "app",
+        quality: "compat",
+        codec: "h264",
+        chunk: async (start, end) =>
+          api.decryptPartial(
+            (await api.remoteRange(stream, start, end)).data,
+            start,
+            stream.key,
+            prepared
+          ),
+      };
+    } catch (error) {
+      const message = String((error && error.message) || error);
+      if (track) {
+        METRICS.failures += 1;
+        METRICS.lastError = message;
+        METRICS.lastErrorAt = Date.now();
+      }
+      if (isUpstreamRejection(message)) {
+        if (track) METRICS.empty += 1;
+        const opened = reportReject(BREAKERS.compat, message);
+        const wait = breakerSeconds(BREAKERS.compat);
+        // 刚拉闸时把「多久后自动重试」写进文案：前端不用再猜，也不用额外接口。
+        const tail = opened && wait ? `（${wait} 秒后自动重试）` : "";
+        throw fail("UPSTREAM_EMPTY", "红果播放源暂不可用：" + message + tail);
+      }
+      // 网络瞬态不算上游拒绝：清掉探测占位，别让熔断器卡在半开。
+      releaseProbe(BREAKERS.compat);
+      throw fail("UPSTREAM_ERROR", "红果播放源异常：" + message);
+    }
+  },
+  // 清晰度清单：给 /api/play 用，失败不抛错（前端只显示 360P 兼容档）。
+  // timeoutMs 是首次探测的上限：/api/play 不能为了菜单把起播拖住。
+  // 「菜单只剩 auto+compat」的偶发退化，多半是上游 6–8s 才返回、刚好越过首个超时窗口，
+  // 所以判定为超时/网络抖动时再等一次，总预算 9s。重试不会重复打上游：
+  // official.info 内部按集做了 inflight 合并，第二次只是接着等同一份在途请求。
+  async quality(id, timeoutMs = 6000) {
+    const wait = acquire(BREAKERS.official);
+    if (wait) return { tiers: [], expire: 0, error: `上游限流，${wait} 秒后重试` };
+    const deadline = Date.now() + 9000;
+    let lastError = null;
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const left = deadline - Date.now();
+        const budget =
+          attempt === 0
+            ? Math.max(1000, Math.min(timeoutMs, left))
+            : Math.max(1000, Math.min(3000, left));
+        try {
+          const info = await withTimeout(official.info(String(id)), budget, "清晰度查询超时");
+          reportOk(BREAKERS.official);
+          return {
+            tiers: info.tiers.map((tier) => ({
+              key: tier.key,
+              label: tier.label,
+              height: tier.height,
+              codec: tier.codec,
+              size: tier.size,
+              bitrate: tier.bitrate,
+            })),
+            expire: info.expire,
+          };
+        } catch (error) {
+          lastError = error;
+          const message = String((error && error.message) || error);
+          // 只有超时/网络抖动值得再等一次；被上游拒绝（空响应/风控/错误码）重试也没用。
+          if (!isTransientNetworkError(message)) break;
+          if (attempt === 0) METRICS.qualityRetries += 1;
+          if (deadline - Date.now() < 800) break;
+        }
+      }
+      throw lastError || new Error("清晰度查询失败");
+    } catch (error) {
+      const message = String((error && error.message) || error);
+      // 与 stream() 同一套判据：被拒绝才熔断，超时/网络抖动只放掉探测。
+      if (isUpstreamRejection(message)) reportReject(BREAKERS.official, message);
+      else releaseProbe(BREAKERS.official);
+      return { tiers: [], expire: 0, error: message };
+    }
+  },
+  // 节点/模型失效时清掉这一集的取址缓存，下一次 stream() 会重新走上游取址（A3 首块校验失败时调用）。
+  // 只清这一集，不动 pageCache/appSearchCache：那两类与播放地址无关。
+  invalidate(id) {
+    const key = String(id);
+    api.streamCache.delete(`${key}|auto`);
+    api.videoInfoCache.delete(key);
+    if (typeof official.invalidate === "function") official.invalidate(key);
+    METRICS.invalidations += 1;
+    METRICS.lastInvalidationAt = Date.now();
+    return true;
+  },
+  // 运维：一次清空 vendor 的四层缓存 + 官方播放模型缓存 + 推荐池。
+  // 上游风控/签名变化时，这是排查的第一步：比进容器删文件快一个量级。
+  clearCache() {
+    const cleared = {};
+    for (const [name, cache] of [
+      ["stream", api.streamCache],
+      ["videoInfo", api.videoInfoCache],
+      ["page", api.pageCache],
+      ["appSearch", api.appSearchCache],
+    ]) {
+      if (!(cache instanceof Map)) continue;
+      cleared[name] = cache.size;
+      cache.clear();
+    }
+    cleared.series = seriesCache.size;
+    seriesCache.clear();
+    cleared.official = typeof official.clearCache === "function" ? official.clearCache() : 0;
+    cleared.recommend = recommendPool ? recommendPool.length : 0;
+    recommendPool = null;
+    recommendPoolAt = 0;
+    METRICS.cacheClears += 1;
+    METRICS.lastCacheClearAt = Date.now();
+    return cleared;
+  },
+  metrics() {
+    return {
+      stream: {
+        attempts: METRICS.attempts,
+        failures: METRICS.failures,
+        empty: METRICS.empty,
+        retries: METRICS.retries,
+        lastError: METRICS.lastError,
+        lastErrorAt: METRICS.lastErrorAt,
+        officialFails: METRICS.officialFails,
+        lastOfficialError: METRICS.lastOfficialError,
+        lastOfficialErrorAt: METRICS.lastOfficialErrorAt,
+        invalidations: METRICS.invalidations,
+        lastInvalidationAt: METRICS.lastInvalidationAt,
+        cacheClears: METRICS.cacheClears,
+        lastCacheClearAt: METRICS.lastCacheClearAt,
+        cooldownHits: METRICS.cooldownHits,
+        officialSkipped: METRICS.officialSkipped,
+        qualityRetries: METRICS.qualityRetries,
+      },
+      official: official.stats,
+      breakers: {
+        official: breakerSummary(BREAKERS.official),
+        compat: breakerSummary(BREAKERS.compat),
+      },
+      // 兼容旧字段（0.9 之前的 /api/metrics 消费者读 breaker.*），等价于 compat 通道。
+      breaker: {
+        fails: BREAKERS.compat.fails,
+        open: breakerState(BREAKERS.compat) === "open",
+        openUntil: BREAKERS.compat.openUntil,
+        lastError: BREAKERS.compat.lastError,
+      },
+      // 通道级计数：web=官网明文通道（主），app=App CENC 通道（回落）
+      channels: api.channelStats || null,
+    };
+  },
+};
+
+// 上游 CDN 侧的瞬时网络故障：DNS 抖动、连接被断、连接重置、读超时。
+// 与「200 空正文」这类身份/风控问题区分开，前者可以立刻重试，后者重试也没用。
+const TRANSIENT_NETWORK = /EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNABORTED|ETIMEDOUT|EPIPE|socket hang up|TLS|Client network socket|getaddrinfo|网络|超时/i;
+
+function isTransientNetworkError(error) {
+  const text = String((error && (error.code ? error.code + " " : "") + ((error && error.message) || error)));
+  return TRANSIENT_NETWORK.test(text);
+}
+
+// ---- 上游熔断（B2）：连续被拒后短时不再打上游（实现在 server/breaker.mjs）----
+// 两条通道分开计数：官方 App 通道被风控时，官网 360P 明文通道通常还活着，不能一起熔断。
+const BREAKERS = { official: createBreaker("official"), compat: createBreaker("compat") };
+
+// 只有「上游在明确拒绝我们」的失败才熔断：空正文、签名失效、风控、403/429。
+// DNS 抖动、TLS 断连属于网络瞬态，交给 stream() 里的单次重试，不该拉闸。
+const UPSTREAM_REJECT =
+  /空响应|video_model|video_tab|device_register|web 播放|风控|冷却中|HTTP 40[13]|HTTP 429/i;
+
+function isUpstreamRejection(message) {
+  return UPSTREAM_REJECT.test(String(message || ""));
+}
+
+function cooldownError(seconds) {
+  const error = fail("UPSTREAM_COOLDOWN", `上游限流，${seconds} 秒后重试`);
+  // http 层据此回 Retry-After，前端据此显示倒计时。
+  error.retryAfter = seconds;
+  return error;
+}
+
+const METRICS = {
+  attempts: 0, failures: 0, empty: 0, retries: 0, lastError: "", lastErrorAt: 0,
+  officialFails: 0, lastOfficialError: "", lastOfficialErrorAt: 0,
+  // 首块校验失败后清缓存重取的次数（A3）：持续增长说明上游签名/CDN 在频繁变化。
+  invalidations: 0, lastInvalidationAt: 0,
+  // 手动清缓存次数（A6）：排查上游风控时最常用的运维动作。
+  cacheClears: 0, lastCacheClearAt: 0,
+  // 熔断命中（B2）：被冷却挡下的请求数；持续增长说明上游在持续拒绝我们。
+  cooldownHits: 0,
+  // 官方通道因熔断被跳过的次数：这些请求直接走了 360P，没有白等模型超时。
+  officialSkipped: 0,
+  // 清晰度查询二次等待的次数：增长说明上游经常在 6–8s 才返回（而不是真的不可用）。
+  qualityRetries: 0,
+};
+
+const CACHE_TTL = 300000;
+const CACHE_MAX = 100;
+setInterval(() => {
+  for (const cache of [api.streamCache, api.videoInfoCache, api.pageCache, api.appSearchCache]) {
+    // 上游实现变更时某个缓存可能不存在或不是 Map：跳过而不是让定时器抛异常拖垮进程。
+    if (!(cache instanceof Map)) continue;
+    for (const [key, value] of cache) {
+      const time = value && typeof value.time === "number" ? value.time : 0;
+      if (Date.now() - time > CACHE_TTL) cache.delete(key);
+    }
+    while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+  }
+}, 60000).unref();

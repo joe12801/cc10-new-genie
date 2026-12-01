@@ -505,7 +505,9 @@ public class AssistantService extends Service {
             Log.i(TAG, "hijack official video -> own play: " + q);
             // 单独开线程：handle() 可能还在等大模型/播报，别让搜索排在它后面
             new Thread(new Runnable() { public void run() {
-                try { handleMovie(q); } catch (Exception e) { Log.e(TAG, "hijack", e); }
+                try {
+                    if (isDrama(q)) handleDrama(q); else handleMovie(q);
+                } catch (Exception e) { Log.e(TAG, "hijack", e); }
             }}).start();
         }
     }
@@ -651,6 +653,9 @@ public class AssistantService extends Service {
                 if (isControl(text)) { awaitingOfficial = false; doControl(text); return; }
                 if (isTvControl(text)) { awaitingOfficial = false; doTvControl(text); return; }
                 if (isTv(text)) { awaitingOfficial = false; handleTv(text); return; }
+                // 短剧要排在电影前面：「我想看短剧万妖图录传」也含「看」，
+                // 落到 isMovie 里会拿去苹果CMS源搜，那边没有短剧。
+                if (isDrama(text)) { awaitingOfficial = false; handleDrama(text); return; }
                 if (isMovie(text)) { awaitingOfficial = false; handleMovie(text); return; }
                 if (isMusic(text)) {
                     awaitingOfficial = false;
@@ -721,12 +726,21 @@ public class AssistantService extends Service {
     String movieService() { return cfg("movie_service", "http://192.168.2.200:8897"); }
 
     /**
+     * 服务地址的静态出口：短剧换季时 TvActivity 要自己再去问一次服务，
+     * 它拿不到 Service 实例，只能读这里（点播流程开始时已经写过一次）。
+     */
+    static volatile String serviceBase = "http://192.168.2.200:8897";
+
+    static String movieServiceStatic() { return serviceBase; }
+
+    /**
      * 是不是「看电影」这类请求。
      * 注意顺序：电视（isTv）先判定，所以「看广东卫视」不会被当成电影。
      */
     boolean isMovie(String t) {
         if (t == null) return false;
         if (t.contains("天气") || t.contains("气温") || t.contains("歌")) return false;
+        if (isDrama(t)) return false;      // 短剧有自己的流程
         if (t.contains("电影") || t.contains("影片") || t.contains("片子")) return true;
         // 「我想看流浪地球」这类说法不含「电影」二字，但显然是在点片。
         // 电视、电视频道已在 isTv 里先一步拦掉，这里不会误伤。
@@ -800,10 +814,16 @@ public class AssistantService extends Service {
         return s.length() < 2 ? "" : s;   // 单字不可能是片名
     }
 
-    /** 电影播放中的控制词（暂停/继续/停止） */
+    /** 电影/短剧播放中的控制词（暂停/继续/停止，短剧还有上一集/下一集/跳到第几集） */
     boolean isMovieControl(String t) {
-        if (t == null || !TvActivity.isMoviePlaying()) return false;
+        if (t == null) return false;
+        // 两种可能在放：我们自己的播放器，或者红果（地址存过就认为可能在放）
+        if (!TvActivity.isMoviePlaying() && !hgKnown()) return false;
         if (t.contains("吗") || t.contains("怎么") || t.contains("为什么")) return false;
+        if (t.contains("下一集") || t.contains("下一節") || t.contains("下一节")
+                || t.contains("上集") || t.contains("下集") || t.contains("跳过")) return true;
+        if (episodeOf(t) > 0) return true;
+        if (t.contains("快进") || t.contains("快退") || t.contains("前进") || t.contains("倒退")) return true;
         if (t.length() > 14) return false;
         return t.contains("暂停") || t.contains("继续") || t.contains("停止") || t.contains("播放")
                 || t.contains("关掉") || t.contains("关闭") || t.contains("退出") || t.contains("别看了");
@@ -811,6 +831,17 @@ public class AssistantService extends Service {
 
     void doMovieControl(String t) {
         try {
+            // 我们自己的播放器没在放，就看看是不是红果在放。红果在电视上是独立
+            // 一个 App，控制词得走它的遥控台；落到下面那几个分支（碰 TvActivity、
+            // 发媒体键）全是空转。
+            if (!TvActivity.isMoviePlaying()) {
+                String base = hgProbe();
+                if (base.length() == 0) base = hgUrlFromHeap();
+                if (base.length() > 0) { hgBaseCache = base; hgPrefSet("hg_base", base); }
+                if (base.length() > 0 && hgIsActive(base)) { hongguoControl(base, t); return; }
+                Log.i(TAG, "movieControl: nothing playing (hg base=" + base.length() + ")");
+                return;
+            }
             if (t.contains("停止") || t.contains("关掉") || t.contains("关闭")
                     || t.contains("退出") || t.contains("别看了")) {
                 // 先把媒体流重新压回去，nPlayer 我们关不掉，但能立刻掐掉声音
@@ -819,6 +850,17 @@ public class AssistantService extends Service {
                 TvActivity.closeMovie();
                 sendMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE);
                 say("已停止。");
+                return;
+            }
+            // 短剧专用：上一集 / 下一集
+            if (t.contains("下一集") || t.contains("下集") || t.contains("跳过")) {
+                String r = TvActivity.skipEpisode(true);
+                if (r != null) say(r);
+                return;
+            }
+            if (t.contains("上集") || t.contains("上一集")) {
+                String r = TvActivity.skipEpisode(false);
+                if (r != null) say(r);
                 return;
             }
             String r = TvActivity.togglePause();
@@ -837,6 +879,7 @@ public class AssistantService extends Service {
 
     /** 处理看电影请求：搜片 -> 取直链 -> 全屏播放 */
     void handleMovie(String text) throws Exception {        // 片名先用大模型抽，失败再退回规则切词（网络断了也还能用）
+        serviceBase = movieService();
         String kw = llmExtractTitle(text);
         if (kw.length() == 0) kw = extractMovieName(text);
         if (kw.length() == 0) { speak("你想看什么电影？"); return; }
@@ -928,6 +971,604 @@ public class AssistantService extends Service {
         } else {
             TvActivity.openUrl(this, it.name, it.url);
         }
+    }
+
+    // ---------------- 短剧点播 ----------------
+
+    /** 短剧相关说法：短剧 / 漫剧 / 微短剧 */
+    boolean isDrama(String t) {
+        if (t == null) return false;
+        return t.contains("短剧") || t.contains("漫剧");
+    }
+
+    /** 从话里剥出剧名（大模型抽不出来时的兜底） */
+    String extractDramaName(String t) {
+        String s = t == null ? "" : t.trim();
+        String[] pre = {
+            "我想看个短剧", "我想看短剧", "我要看短剧", "帮我找短剧", "帮我放短剧",
+            "我想看个漫剧", "我想看漫剧", "我要看漫剧",
+            "短剧", "漫剧", "微短剧",
+            "我想看", "我要看", "帮我找", "帮我放", "播放", "放", "看"
+        };
+        boolean cut = true;
+        while (cut) {
+            cut = false;
+            for (String p : pre) {
+                if (s.startsWith(p) && s.length() > p.length()) {
+                    s = s.substring(p.length()).trim();
+                    cut = true;
+                    break;
+                }
+            }
+        }
+        if (s.equals("短剧") || s.equals("漫剧") || s.length() < 2) return "";
+        return s;
+    }
+
+    /**
+     * 短剧点播：搜剧 -> 取某季分集 -> 整季交给播放器连播。
+     *
+     * 跟电影最大的不同是「集」：短剧一集两分钟，六十集起步，所以不能走
+     * 「一集一个地址」那套（每集都要回来问一次服务），而是一次把整季传进去，
+     * 由 TvActivity 自己接下一集；本季放完它会带着 nextSeasonId 再回来要下一季。
+     */
+    void handleDrama(String text) throws Exception {
+        serviceBase = movieService();
+        String kw = llmExtractTitle(text);
+        if (kw.length() == 0) kw = extractDramaName(text);
+        if (kw.length() == 0) { speak("你想看哪部短剧？"); return; }
+        movieFlowAt = System.currentTimeMillis();
+
+        try { TvActivity.openLoading(this, "正在找短剧：" + kw); } catch (Exception ignored) {}
+
+        musicUnlockUntil = System.currentTimeMillis() + 4 * 60 * 1000L;
+        silenceStreams();
+        if (music.isActive()) music.stop();
+        if (live != null) { try { live.stop(); } catch (Exception ignored) {} }
+
+        // 首选设备自带的红果短剧：正版片源、有观看记录、一集放完会自己接下一集。
+        // 它左下角「扫码」会开一个局域网遥控台，直接调接口就能搜索并开播。
+        // 只有接口拿不到（弹窗打不开、App 没登录）才退回自建中继。
+        new Thread(new Runnable() {
+            public void run() { say("正在打开红果短剧"); }
+        }).start();
+        if (playDramaViaApi(kw)) {
+            Log.i(TAG, "drama via hongguo api: " + kw);
+            return;
+        }
+        Log.w(TAG, "hongguo app miss, fallback to relay: " + kw);
+        musicUnlockUntil = System.currentTimeMillis() + 2 * 60 * 1000L;
+        silenceStreams();
+
+        DramaClient client = new DramaClient(movieService());
+        List<DramaClient.Show> shows = client.search(kw);
+        if (shows.isEmpty()) {
+            Log.i(TAG, "drama not found: " + kw);
+            musicUnlockUntil = 0;
+            say("没找到" + kw + "这部短剧。");
+            TvActivity.closeMovie();
+            if (TvActivity.instance == null) silenceStreams();
+            return;
+        }
+
+        // 服务端已经按「完全同名 > 以关键词开头 > 包含」排好序了，短剧不需要再让
+        // 大模型挑（片名基本是唯一的，歧义只在「第几季」，而那是要排在最前的）。
+        DramaClient.Show pick = shows.get(0);
+        DramaClient.Detail d = client.detail(pick.id, pick.source);
+        // 这条线路取不到分集就换下一部同名片试试
+        for (int i = 1; i < shows.size() && d.eps.isEmpty(); i++) {
+            pick = shows.get(i);
+            d = client.detail(pick.id, pick.source);
+        }
+        if (d.eps.isEmpty()) {
+            Log.w(TAG, "drama no episodes: " + kw);
+            musicUnlockUntil = 0;
+            say("找到" + kw + "，但取不到播放地址。");
+            TvActivity.closeMovie();
+            if (TvActivity.instance == null) silenceStreams();
+            return;
+        }
+
+        String[] urls = new String[d.eps.size()];
+        String[] names = new String[d.eps.size()];
+        for (int i = 0; i < d.eps.size(); i++) {
+            urls[i] = d.eps.get(i).url;
+            names[i] = d.eps.get(i).name;
+        }
+        String title = d.name.length() > 0 ? d.name : pick.name;
+        if (d.season > 1) title = title + "（第" + d.season + "季）";
+        Log.i(TAG, "drama: " + title + " | " + pick.source + " | 全" + urls.length
+                + "集 | next=" + d.nextId);
+        say("正在播放" + title + "，共" + urls.length + "集。");
+        TvActivity.openDrama(this, title, urls, names, d.nextId, pick.source);
+    }
+
+    // ---------------- 红果短剧 App 内点播 ----------------
+    //
+    // 设备本来就装了红果短剧（com.hongguotv.nativeapp）。跟自建中继比，它片源
+    // 正规、有观看记录、一集放完自动接下一集，所以当首选。
+    //
+    // 麻烦在三个地方：一是 Flutter 写的，uiautomator 导不出控件树，只能按坐标点；
+    // 二是 input 命令送不进中文（会直接把 input 进程打挂），只能靠拼音搜；
+    // 三是搜索框只认完整拼音，少一个字母就是「暂无结果」。
+    // 好在搜索结果按相关度排，完整拼音的第一条就是正季，播放后 media_session
+    // 会报出「剧名第几季, 第几集」，正好可以用来验收有没有点错。
+
+    static final String HG_PKG = "com.hongguotv.nativeapp";
+
+    /** 剧名转拼音：红果的搜索框吃拼音，中文送不进去 */
+    String llmPinyin(String name) {
+        if (name == null || name.length() == 0) return "";
+        final String n = name;
+        try {
+            java.util.concurrent.FutureTask<String> task =
+                    new java.util.concurrent.FutureTask<String>(
+                            new java.util.concurrent.Callable<String>() {
+                                public String call() {
+                                    try {
+                                        String sys = "把中文影视剧名转成拼音，用来在 App 的搜索框里搜。"
+                                                + "只输出拼音：全小写、不带声调、不带空格、不带标点，不要解释、不要加字。"
+                                                + "最多取前 6 个字，长了就截断，搜索框太长会报错。"
+                                                + "多音字按剧名的读法：「万妖图录传」的传是 zhuàn，"
+                                                + "「重生」的重是 chóng，「还珠」的还读 huán，"
+                                                + "「斩神」是 zhanshen，「赘婿」是 zhuixu。";
+                                        String r = askLLMOnce(sys, n, 64);
+                                        if (r == null) return "";
+                                        r = r.trim().toLowerCase();
+                                        // 顺带把声调符号和模型爱加的引号注释一起滤掉
+                                        r = r.replaceAll("[^a-z]", "");
+                                        return r;
+                                    } catch (Exception e) { return ""; }
+                                }
+                            });
+            llmExec.execute(task);
+            String py = task.get(6, TimeUnit.SECONDS);
+            Log.i(TAG, "pinyin: " + n + " -> " + py);
+            return py == null ? "" : py;
+        } catch (Exception e) {
+            Log.w(TAG, "pinyin failed: " + name);
+            return "";
+        }
+    }
+
+    /** 跑一条 root shell 并取标准输出（stderr 也并进来，命令失败时能看见原因） */
+    String sh(String cmd) {
+        try {
+            java.lang.ProcessBuilder pb = new java.lang.ProcessBuilder("su", "-c", cmd);
+            pb.redirectErrorStream(true);
+            java.lang.Process p = pb.start();
+            String out = readAll(p.getInputStream());
+            p.waitFor();
+            return out == null ? "" : out;
+        } catch (Exception e) {
+            Log.w(TAG, "sh failed: " + e.getMessage());
+            return "";
+        }
+    }
+
+    static void nap(long ms) {
+        try { Thread.sleep(ms); } catch (Exception ignored) {}
+    }
+
+    /** 红果是不是在前台 */
+    boolean hgForeground() {
+        return sh("dumpsys window | grep mCurrentFocus").contains(HG_PKG);
+    }
+
+    /**
+     * 直接从红果进程的内存里把遥控台地址挖出来。
+     *
+     * 这是看它源码（github.com/N3urda/hongguoTV）之后定下的正经办法。它的
+     * PhoneControlServer 长这样：
+     *
+     *     token = ByteArray(24).also { SecureRandom().nextBytes(it) }
+     *     listener = ServerSocket(0)                 // 端口由系统随机给
+     *     url = "http://${hostAddress}:${localPort}/$token"
+     *
+     * 也就是说端口和 token 都是启动时随机生成的，铁定不是固定值（实测换过
+     * 五六个）。更要命的是 PhoneConsole 的 resume()/stop()：切后台就 close
+     * 掉服务，回前台又 start() 起一个全新的——而那时 show=false，屏幕上
+     * 根本不显示新地址。所以「扫码一次记下来」这条路走不通，每隔一会儿就失效。
+     *
+     * 但 url 这个 String 就活生生躺在它的 Java 堆里。我们有 root，am dumpheap
+     * 导出堆再从里面 grep 出来即可：不点屏幕、不挑页面、播放页照样能用。
+     *
+     * @return 验证可用的地址，拿不到给空串
+     */
+    String hgUrlFromHeap() {
+        String pids = sh("pidof " + HG_PKG).trim();
+        if (pids.length() == 0) return "";
+        String f = "/data/local/tmp/hg.hprof";
+        java.util.LinkedHashSet<String> cands = new java.util.LinkedHashSet<String>();
+        for (String pid : pids.split("\\s+")) {
+            if (pid.length() == 0) continue;
+            // 导出偶尔会吐 0 字节（还没写完就先返回了），重试一次再认，别为这个抖
+            // 动就退回点屏幕
+            for (int attempt = 0; attempt < 2; attempt++) {
+                String out = sh("rm -f " + f + "; am dumpheap " + pid + " " + f
+                        + " >/dev/null 2>&1; "
+                        + "grep -a -oE 'http://[0-9.]+:[0-9]+/[0-9a-f]{32,64}' " + f
+                        + " 2>/dev/null | sort -u; rm -f " + f);
+                if (out.trim().length() == 0) {
+                    Log.i(TAG, "hg heap: empty dump pid=" + pid + " attempt=" + attempt);
+                    nap(800);
+                    continue;
+                }
+                for (String line : out.split("\n")) {
+                    line = line.trim();
+                    if (line.endsWith("/")) continue;
+                    // 堆里可能同时留着上一轮的旧地址，token 是 24 字节 → 48 位十六进制
+                    String tk = line.substring(line.lastIndexOf('/') + 1);
+                    if (tk.length() < 32) continue;
+                    cands.add(line);
+                }
+                break;
+            }
+        }
+        for (String c : cands) {
+            if (hgApi(c, "{\"action\":\"status\"}").length() > 0) {
+                Log.i(TAG, "hg url from heap: " + c);
+                return c;
+            }
+        }
+        Log.w(TAG, "hg heap: no live url among " + cands.size());
+        return "";
+    }
+
+    /**
+     * 打开「手机扫码控制」弹窗，从控件树里捡出控制台地址；拿不到返回空。
+     *
+     * 红果左下角那个「扫码」不是登录用的，是把它自己变成一台局域网遥控台：
+     * 手机浏览器打开就能搜剧、选片、直接让电视播。
+     *
+     * 这条路现在只是兜底（首选 hgUrlFromHeap）。难点是「扫码」只在首页能点开，
+     * 播放页和详情页上根本没渲染；判断当前在哪个页面试过几套办法都不可靠
+     * （Flutter 不出控件树，media_session 在播放页暂停时会短暂报不出状态）。
+     * 所以这里不猜，三档重试，一档比一档多做一步，哪档成了算哪档。
+     */
+    String hgControlUrl(int sw, int shh) {
+        java.util.regex.Pattern P =
+                java.util.regex.Pattern.compile("http://[0-9.]+:\\d+/[0-9a-f]{16,}");
+
+        String hit = hgDumpUrl(P);
+        if (hit != null) return hit;      // 弹窗还开着，直接拿
+
+        int bx = 70 * sw / 1280, by = 533 * shh / 800;   // 左侧导航的空白处，用来挪焦点
+        int x  = 45 * sw / 1280, y  = 708 * shh / 800;   // 左下「扫码」
+
+        String[] how = {"直点", "先左滑退播放页", "冷启一次回首页"};
+        for (int r = 0; r < how.length; r++) {
+            if (r == 1) {
+                Log.i(TAG, "hg round 1: leave player with right-to-left swipe");
+                // 红果全屏播放页要向左滑才退得出来，按返回容易直接把 App 退掉
+                sh("input swipe " + (1000 * sw / 1280) + " " + (400 * shh / 800) + " "
+                 + (80 * sw / 1280) + " " + (400 * shh / 800) + " 300; sleep 2");
+            }
+            if (r == 2) {
+                // 左滑一般只退到「详情页」，而详情页上同样没有「扫码」——实测三轮
+                // 全空就是这么来的。只有冷启动才稳定落在首页，所以这一档干脆重来，
+                // 反正上一部已经不要了。
+                Log.i(TAG, "hg round 2: cold restart back to home");
+                sh("am force-stop " + HG_PKG + "; sleep 2; "
+                 + "am start -n " + HG_PKG + "/.MainActivity; sleep 6");
+            }
+
+            // 焦点停在热门卡片上时，第一下点「扫码」只会把焦点挪开，所以先点一下空白
+            sh("input tap " + bx + " " + by + "; sleep 1; input tap " + x + " " + y);
+            Log.i(TAG, "hg tap(" + x + "," + y + ") round=" + r);
+
+            // 弹窗是渐进渲染的：先出现外框和说明，地址那行晚一点才有，多抓几次
+            for (int i = 0; i < 3; i++) {
+                nap(1500);
+                hit = hgDumpUrl(P);
+                if (hit != null) {
+                    Log.i(TAG, "hg url round=" + r + " try=" + i + ": " + hit);
+                    return hit;
+                }
+            }
+        }
+        Log.w(TAG, "hg no panel after " + how.length + " rounds");
+        return "";
+    }
+
+    /** dump 一次控件树找遥控台地址；没有返回 null */
+    String hgDumpUrl(java.util.regex.Pattern P) {        String xml = sh("rm -f /sdcard/hg.xml; uiautomator dump /sdcard/hg.xml >/dev/null 2>&1; "
+                + "cat /sdcard/hg.xml");
+        java.util.regex.Matcher m = P.matcher(xml);
+        if (m.find()) return m.group();
+        if (xml.contains("手机扫码控制")) Log.i(TAG, "hg panel up but no url yet");
+        return null;
+    }
+
+    /** 遥控台地址。token 只在红果进程重启时重生成，所以本进程内能复用就复用 */
+    static String hgBaseCache = "";
+
+    /**
+     * 地址落盘。
+     *
+     * 端口和 token 只在红果自己重启时才变，我们这边服务重启、重装 APK 都不该
+     * 再去扫一次码——用户扫一次就该一直用下去，这也是用户明确要求的。
+     */
+    String hgPref(String k) {
+        try {
+            return getSharedPreferences("cc10", MODE_PRIVATE).getString(k, "");
+        } catch (Exception e) { return ""; }
+    }
+
+    void hgPrefSet(String k, String v) {
+        try {
+            getSharedPreferences("cc10", MODE_PRIVATE).edit().putString(k, v).apply();
+        } catch (Exception ignored) {}
+    }
+
+    /** 有没有存过地址（只看本地，不打网络） */
+    boolean hgKnown() {
+        if (hgBaseCache.length() == 0) hgBaseCache = hgPref("hg_base");
+        return hgBaseCache.length() > 0;
+    }
+
+    /**
+     * 只试缓存里那个地址，绝不碰界面。
+     *
+     * 分出来是因为「开弹窗」要先把 App 拉到前台、移焦点、点坐标、等渲染，全程
+     * 十几秒；而缓存探测只是一个 HTTP 请求，App 在后台也照样能用。先把便宜的事
+     * 做掉，省得每次点播都白等一轮。
+     */
+    String hgProbe() {
+        if (!hgKnown()) return "";
+        if (hgApi(hgBaseCache, "{\"action\":\"status\"}").length() > 0) return hgBaseCache;
+        Log.i(TAG, "hg cached url dead: " + hgBaseCache);
+        hgBaseCache = "";
+        hgPrefSet("hg_base", "");
+        return "";
+    }
+
+    /** 拿遥控台地址：缓存 → 读进程内存 → 兜底才去点「扫码」 */
+    String hgBase(int sw, int shh) {
+        String b = hgProbe();
+        if (b.length() == 0) b = hgUrlFromHeap();
+        if (b.length() == 0) b = hgControlUrl(sw, shh);
+        if (b.length() > 0) { hgBaseCache = b; hgPrefSet("hg_base", b); }
+        return b;
+    }
+
+    /** 遥控台是不是正在放东西 */
+    boolean hgIsActive(String base) {
+        try {
+            return new org.json.JSONObject(hgApi(base, "{\"action\":\"status\"}"))
+                    .optBoolean("active", false);
+        } catch (Exception e) { return false; }
+    }
+
+    /** 给遥控台发一条命令 */
+    String hgCmd(String base, String action, String extra) {
+        String json = "{\"action\":\"" + action + "\"" + (extra == null ? "" : "," + extra) + "}";
+        String r = hgApi(base, json);
+        Log.i(TAG, "hg cmd " + action + (extra == null ? "" : " " + extra) + " -> " + r);
+        return r;
+    }
+
+    /** 中文或阿拉伯数字转成数：「第十二集」和「第12集」都要认 */
+    int cnNumber(String s) {
+        if (s == null || s.length() == 0) return 0;
+        try { return Integer.parseInt(s); } catch (Exception ignored) {}
+        String d = "零一二三四五六七八九";
+        int n = 0, cur = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            int k = d.indexOf(c);
+            if (k >= 0) cur = k;
+            else if (c == '十') { n += (cur == 0 ? 1 : cur) * 10; cur = 0; }
+            else if (c == '百') { n += (cur == 0 ? 1 : cur) * 100; cur = 0; }
+            else if (c == '两') cur = 2;
+            else return 0;
+        }
+        return n + cur;
+    }
+
+    /** 从「跳到第12集」「看第三集」里抠集数，抠不到给 0 */
+    int episodeOf(String t) {
+        if (t == null) return 0;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("第\\s*([0-9]+|[零一二三四五六七八九十百两]+)\\s*[集话話期]")
+                .matcher(t);
+        if (!m.find()) return 0;
+        return cnNumber(m.group(1));
+    }
+
+    /**
+     * 红果播放中的控制词。
+     *
+     * 跟手机上那个网页的按钮一一对应：上一集 previous、下一集 next、
+     * 「播放此集」episode{value}、暂停 pause、继续 resume、±15 秒 forward/backward。
+     * 电视上真正在跑的是红果，我们内置播放器此刻是空的，所以命令必须发给它。
+     */
+    void hongguoControl(String base, String t) {
+        if (t.contains("停止") || t.contains("关掉") || t.contains("关闭")
+                || t.contains("退出") || t.contains("别看了")) {
+            hgCmd(base, "pause", null);
+            say("已暂停。要退出播放，遥控器上按一下返回。");
+            return;
+        }
+        int ep = episodeOf(t);
+        if (ep > 0) {
+            hgCmd(base, "episode", "\"value\":" + ep);
+            say("已跳到第" + ep + "集。");
+            return;
+        }
+        if (t.contains("上一集") || t.contains("上集")) {
+            hgCmd(base, "previous", null);
+            say("上一集。");
+            return;
+        }
+        if (t.contains("下一集") || t.contains("下集") || t.contains("跳过")) {
+            hgCmd(base, "next", null);
+            say("下一集。");
+            return;
+        }
+        if (t.contains("快退") || t.contains("倒退") || t.contains("后退")) {
+            hgCmd(base, "backward", null);
+            say("倒退十五秒。");
+            return;
+        }
+        if (t.contains("快进") || t.contains("前进")) {
+            hgCmd(base, "forward", null);
+            say("前进十五秒。");
+            return;
+        }
+        if (t.contains("暂停")) {
+            hgCmd(base, "pause", null);
+            say("已暂停。");
+            return;
+        }
+        hgCmd(base, "resume", null);
+        say("继续播放。");
+    }
+
+    /** 往遥控台发一条命令，返回响应 JSON（失败给空串） */
+    String hgApi(String base, String json) {
+        try {
+            HttpURLConnection c = (HttpURLConnection) new URL(base + "/api").openConnection();
+            c.setConnectTimeout(5000);
+            c.setReadTimeout(20000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setRequestProperty("X-Control-Request", "1");     // 少这个头会回 403
+            c.setRequestProperty("Origin", base.substring(0, base.indexOf('/', 7)));
+            c.setRequestProperty("Referer", base);
+            OutputStream os = c.getOutputStream();
+            os.write(json.getBytes(StandardCharsets.UTF_8));
+            os.close();
+            InputStream is = c.getInputStream();
+            String r = readAll(is);
+            is.close();
+            return r == null ? "" : r;
+        } catch (Exception e) {
+            Log.w(TAG, "hg api failed: " + e.getMessage());
+            return "";
+        }
+    }
+
+    /**
+     * 用红果自己的遥控接口搜剧并开播。
+     *
+     * 比照着界面点坐标强得多：接口收中文（不用赌拼音）、按 id 播放（不会点岔）、
+     * 一次请求就到底（不用等页面一层层加载），还能直接问它现在播到第几集。
+     *
+     * @return 接口确认已经在放这部
+     */
+    boolean playDramaViaApi(String kw) {
+        if (kw == null || kw.length() == 0) return false;
+
+        int sw = 1280, shh = 800;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("(\\d{3,4})x(\\d{3,4})").matcher(sh("wm size"));
+        if (m.find()) { sw = Integer.parseInt(m.group(1)); shh = Integer.parseInt(m.group(2)); }
+
+        // 一、先试缓存里的地址（一个请求的事，App 在后台也能用）。
+        String base = hgProbe();
+
+        // 二、地址失效了（红果切前后台就会换 token）就读它的进程内存拿新的，
+        // 照样不碰屏幕、不看当前是哪个页面。
+        if (base.length() == 0) base = hgUrlFromHeap();
+        if (base.length() > 0) { hgBaseCache = base; hgPrefSet("hg_base", base); }
+
+        // 三、连进程都没起（或堆里翻不到）才动界面：先拉起 App，最后兜底点一次扫码。
+        if (base.length() == 0) {
+            if (!hgForeground()) {
+                Log.i(TAG, "hg: bring to front");
+                sh("am start -n " + HG_PKG + "/.MainActivity; sleep 4");
+            }
+            base = hgBase(sw, shh);
+        }
+        if (base.length() == 0) { Log.w(TAG, "hg: no control url"); return false; }
+        Log.i(TAG, "hg control: " + base);
+
+        String q = kw.replace("\\", "").replace("\"", "");
+        String sr = hgApi(base, "{\"action\":\"search\",\"kind\":\"search\",\"page\":1,\"query\":\""
+                + q + "\"}");
+        if (sr.length() == 0) { Log.w(TAG, "hg: search failed"); return false; }
+
+        String id = "", name = "";
+        int scope = 0;
+        try {
+            org.json.JSONArray arr = new org.json.JSONObject(sr).optJSONArray("items");
+            if (arr == null || arr.length() == 0) {
+                Log.w(TAG, "hg: no result for " + kw);
+                sh("input keyevent 4");
+                return false;
+            }
+            // 完全同名优先（「万妖图录传」要的是全 60 集那部，不是搜出来的第一季），
+            // 退一步取以它开头且最短的，避免落到「第十五季」上
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject it = arr.getJSONObject(i);
+                String t = it.optString("title", "");
+                if (t.equals(kw)) {
+                    id = it.optString("id"); name = t; scope = it.optInt("scope", 0);
+                    break;
+                }
+            }
+            if (id.length() == 0) {
+                for (int i = 0; i < arr.length(); i++) {
+                    org.json.JSONObject it = arr.getJSONObject(i);
+                    String t = it.optString("title", "");
+                    if (t.startsWith(kw) && (name.length() == 0 || t.length() < name.length())) {
+                        id = it.optString("id"); name = t; scope = it.optInt("scope", 0);
+                    }
+                }
+            }
+            if (id.length() == 0) {
+                org.json.JSONObject it = arr.getJSONObject(0);
+                id = it.optString("id"); name = it.optString("title", ""); scope = it.optInt("scope", 0);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "hg search parse failed", e);
+            sh("input keyevent 4");
+            return false;
+        }
+
+        Log.i(TAG, "hg pick: " + name + " (" + id + ")");
+        String pr = hgApi(base, "{\"action\":\"play\",\"id\":\"" + id
+                + "\",\"source\":\"search\",\"scope\":" + scope + "}");
+        Log.i(TAG, "hg play: " + pr);
+        // 这里千万别按 BACK 去关弹窗：播放页刚起来，一按就退回详情页，等于没播。
+        // 弹窗在开播后会自己收起来。
+        // 但要把我们那张「正在找短剧」的等待画面收掉，否则它被红果盖在后台，
+        // 用户退出红果时会看到一张定格的等待画面。
+        try { TvActivity.closeUi(); } catch (Exception ignored) {}
+
+        // 开播后隔一会儿问一次状态，兼做两件事：确认放的是不是这部剧、以及
+        // 「被按了暂停就按回来」。
+        //
+        // 后者是实测踩出来的：接口回「已发送到电视」、播放页也起来了，但语音
+        // 播报那一下会短暂抢走音频焦点，红果就停在第一帧不动了（media_session
+        // 里能看到 position 定在那儿、speed=0），而且它自己不会恢复。用户看到
+        // 的就是「剧打开了但没在放」，所以这里必须补一次 resume。
+        boolean resumed = false;
+        for (int i = 0; i < 10; i++) {
+            nap(800);
+            String st = hgApi(base, "{\"action\":\"status\"}");
+            if (st.length() == 0) continue;
+            try {
+                org.json.JSONObject j = new org.json.JSONObject(st);
+                if (!j.optBoolean("active", false)) continue;
+                String t = j.optString("title", "");
+                Log.i(TAG, "hg status: " + t + " ep" + j.optInt("episode", 0)
+                        + "/" + j.optInt("episodes", 0) + " playing=" + j.optBoolean("playing", false));
+                if (!j.optBoolean("playing", false) && !resumed) {
+                    resumed = true;
+                    Log.i(TAG, "hg paused after play, resume: "
+                            + hgApi(base, "{\"action\":\"resume\"}"));
+                    continue;      // 让它再跑一轮，确认真的动起来了
+                }
+                if (t.length() == 0 || t.contains(kw) || kw.contains(t)) return true;
+                Log.w(TAG, "hg picked wrong: want=" + kw + " got=" + t);
+                return false;
+            } catch (Exception ignored) {}
+        }
+        // 接口已经受理，电视可能还在缓冲；查不到状态别急着判失败去换中继
+        return true;
     }
 
     /**

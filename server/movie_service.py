@@ -43,6 +43,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import drama_service
+
 PORT = 8897
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONF_PATH = os.path.join(HERE, "movie_sources.json")
@@ -442,8 +444,47 @@ class H(BaseHTTPRequestHandler):
                     "using": [s.get("name") for s in srcs[:int(conf.get("max_sources", 12))]],
                     "remote_list": conf.get("remote_list", ""),
                     "demo": conf.get("demo"),
+                    "drama": drama_service.health(conf),
                     "stat": _stat,
                 })
+                return
+
+            # ---------- 短剧 ----------
+            if u.path == "/drama/health":
+                self._json(drama_service.health(load_conf()))
+                return
+
+            if u.path == "/drama/search":
+                if not wd:
+                    self._json({"ok": False, "msg": "缺少 wd"}, 400)
+                    return
+                items = drama_service.search(wd, load_conf())
+                self._json({"ok": True, "wd": wd, "count": len(items), "items": items})
+                return
+
+            if u.path == "/drama/detail":
+                did = (q.get("id") or [""])[0].strip()
+                src = (q.get("source") or ["hongguo"])[0].strip()
+                if not did:
+                    self._json({"ok": False, "msg": "缺少 id"}, 400)
+                    return
+                host = self.headers.get("Host") or ("127.0.0.1:%d" % PORT)
+                quality = (q.get("q") or ["compat"])[0].strip()
+                try:
+                    d = drama_service.detail(load_conf(), did, src, host, quality)
+                except Exception as e:
+                    self._json({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}, 502)
+                    return
+                self._json(d)
+                return
+
+            if u.path.startswith("/drama/stream/"):
+                ep = urllib.parse.unquote(u.path[len("/drama/stream/"):]).strip()
+                if not ep:
+                    self._json({"ok": False, "msg": "缺少集ID"}, 400)
+                    return
+                quality = (q.get("q") or ["compat"])[0].strip()
+                drama_service.relay_stream(self, ep, quality)
                 return
 
             if u.path == "/search":

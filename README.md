@@ -272,6 +272,68 @@ server/pick_sources.py    源体检：78 个源跑固定关键词打分，结果
   解锁窗口是「搜索/起播这 2 分钟 + 内置播放器处于电影模式期间」，关掉播放器立刻恢复静音；
   交给 nPlayer 时才续 3 小时。以前是无条件放开 4 小时，片看完了精灵的声音全漏出来。
 
+## 短剧点播（走电视上自带的红果短剧）
+
+短剧首选电视上本来就装着的 **红果短剧**（`com.hongguotv.nativeapp`），不自己找片源：
+正版、有观看记录、一集放完自己接下一集。只有它拿不到（没登录、进程被禁）才退回
+`server/drama_service.py` 那套自建中继。
+
+它左下角有个「扫码」，点开会把它自己变成一台局域网遥控台，手机浏览器打开就能搜剧、
+选片、跳集。我们直接调这台遥控台的接口，比照着屏幕点坐标强得多：接口收中文（不用赌
+拼音）、按 id 播放（不会点岔）、一次请求到底，还能回读当前播到第几集。
+
+```
+POST {base}/api
+  Content-Type: application/json
+  X-Control-Request: 1          少这个头 → 403
+  Origin: http://<ip>:<port>    必须是这个值 → 否则 403
+  Referer: {base}
+
+{"action":"status"}                              → 当前标题/第几集/playing
+{"action":"search","kind":"search","page":1,"query":"万妖图录传"}
+{"action":"play","id":"<id>","source":"search","scope":0}
+{"action":"next"|"previous"|"pause"|"resume"|"forward"|"backward"}
+{"action":"episode","value":20}                   → 跳到第 20 集
+{"action":"speed","value":1.5} / {"action":"quality","value":1080}
+```
+
+### 地址为什么不能写死（重点）
+
+源码在 [N3urda/hongguoTV](https://github.com/N3urda/hongguoTV)，`PhoneControlServer.kt`：
+
+```kotlin
+private val token = ByteArray(24).also { SecureRandom().nextBytes(it) }   // 48 位十六进制
+private val host = "${local.hostAddress}:${listener.localPort}"           // ServerSocket(0)，端口随机
+val url = "http://$host/$token"
+```
+
+而 `PhoneConsole.kt` 里 `stop()`（切后台）会 `close()` 掉服务，`resume()`（回前台）又
+`start()` 起一个全新的——**token 和端口每次都换**，且那时 `show=false`，屏幕上根本
+不显示新地址。所以「扫一次码把地址记下来」这条路走不通：实测五分钟内换了五个地址。
+
+真正的解法是**从它的进程堆里读**：那个 `url` String 就活在 Java 堆里，我们有 root，
+`am dumpheap <pid> /data/local/tmp/hg.hprof` 之后 `grep -a -oE 'http://[0-9.]+:[0-9]+/[0-9a-f]{32,64}'`
+就能捞出来。不点屏幕、不看当前是哪个页面，播放页照样能用。
+
+**只有一种情况真的要扫码**：红果进程是全新的（`enabled=false`，服务压根没起）。
+这时才会走点屏幕那套兜底：点左下「扫码」→ 不行左滑退出播放页再点 → 还不行冷启一次
+回首页再点。代价是约 45 秒，所以能不动进程就别动。
+
+### 播放控制的坑
+
+- **开播后别按 BACK 关弹窗**：播放页刚起来，一按就退回详情页，等于没播。弹窗会自己收。
+- **开播后要补一次 `resume`**：接口回「已发送到电视」、播放页也起来了，但语音播报那一下
+  会短暂抢走音频焦点，红果就停在第一帧不动（`media_session` 里 position 定住、`speed=0`），
+  而且它自己不会恢复。用户看到的就是「剧打开了但没在放」。
+- 选片按「完全同名 > 以关键词开头且最短 > 第一条」，避免落到「第十五季」上。
+
+| 说法 | 行为 |
+|---|---|
+| 「我想看短剧聚宝仙盆之杂灵根才是真BOSS」 | 红果内搜索 → 按 id 开播 → 确认标题对得上 |
+| 「下一集」「上一集」 | `next` / `previous` |
+| 「跳到第二十集」 | `episode{value:20}`，中文数字也认 |
+| 「暂停」「继续」「快进」「快退」 | `pause` / `resume` / `forward` / `backward` |
+
 ## 官方影视技能抢播（说「我要流浪地球」弹出优酷）
 
 原厂云端会把「我要流浪地球」判定成点播，直接起 `com.youku.iot`：

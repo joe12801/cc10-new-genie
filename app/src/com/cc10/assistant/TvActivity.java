@@ -31,6 +31,11 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
     static final String EXTRA_CHANNEL = "channel";
     static final String EXTRA_URL = "url";
     static final String EXTRA_TITLE = "title";
+    // 短剧：整季的分集一起传进来，播完一集自动接下一集
+    static final String EXTRA_EP_URLS = "ep_urls";
+    static final String EXTRA_EP_NAMES = "ep_names";
+    static final String EXTRA_NEXT_SEASON = "next_season";
+    static final String EXTRA_DRAMA_SOURCE = "drama_source";
 
     public static volatile TvActivity instance;
 
@@ -47,6 +52,17 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
     /** 电影模式：不走频道表，直接用给定地址播放，且允许暂停/继续 */
     boolean movieMode = false;
     String movieTitle = "";
+
+    /** 短剧模式：整季分集连播，一集放完自动下一集，本季完自动接下一季 */
+    boolean dramaMode = false;
+    String[] epUrls = new String[0];
+    String[] epNames = new String[0];
+    int epIndex = 0;
+    String nextSeasonId = "";
+    String dramaSource = "hongguo";
+    String seriesTitle = "";
+    /** 连续起播失败计数，避免所有分集都坏了还在死循环 */
+    int epFailCount = 0;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -98,7 +114,15 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
         // 音频继续走闹钟流：与助手播报一致，且不受精灵静音策略影响
         setVolumeControlStream(AudioManager.STREAM_ALARM);
 
-        if (directUrl != null && directUrl.length() > 0) {
+        String[] eus = getIntent().getStringArrayExtra(EXTRA_EP_URLS);
+        if (eus != null && eus.length > 0) {
+            // 短剧：整季一次传进来，播完自动接下一集
+            beginDrama(eus,
+                    getIntent().getStringArrayExtra(EXTRA_EP_NAMES),
+                    getIntent().getStringExtra(EXTRA_NEXT_SEASON),
+                    getIntent().getStringExtra(EXTRA_DRAMA_SOURCE),
+                    title);
+        } else if (directUrl != null && directUrl.length() > 0) {
             // 电影模式：地址已由服务端解析好，直接起播
             movieMode = true;
             movieTitle = title.length() > 0 ? title : "电影";
@@ -151,6 +175,24 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
         c.startActivity(i);
     }
 
+    /**
+     * 短剧入口：把整季分集一起传进来。
+     * 短剧一集才两分钟，靠「播完再回来问一次服务」会明显卡顿，所以一次给全季，
+     * 播到第 N 集时已经在放第 N+1 集的地址了（切换只花一次 MediaPlayer 准备的时间）。
+     */
+    public static void openDrama(Context c, String title, String[] urls, String[] names,
+                                 String nextSeason, String source) {
+        Intent i = new Intent(c, TvActivity.class);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        i.putExtra(EXTRA_TITLE, title);
+        i.putExtra(EXTRA_URL, "");
+        i.putExtra(EXTRA_EP_URLS, urls);
+        i.putExtra(EXTRA_EP_NAMES, names);
+        i.putExtra(EXTRA_NEXT_SEASON, nextSeason == null ? "" : nextSeason);
+        i.putExtra(EXTRA_DRAMA_SOURCE, source == null ? "hongguo" : source);
+        c.startActivity(i);
+    }
+
     /** 搜索中的等待画面：只显示文字，不播放 */
     public static void openLoading(Context c, String text) {
         Intent i = new Intent(c, TvActivity.class);
@@ -189,6 +231,133 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
+    // ---------------- 短剧连播 ----------------
+
+    void beginDrama(String[] urls, String[] names, String next, String source, String title) {
+        dramaMode = true;
+        // 复用电影模式：唤醒/解锁音量/语音暂停都走同一条路，少一套分支
+        movieMode = true;
+        epUrls = urls == null ? new String[0] : urls;
+        epNames = names == null ? new String[0] : names;
+        nextSeasonId = next == null ? "" : next;
+        dramaSource = (source == null || source.length() == 0) ? "hongguo" : source;
+        seriesTitle = title == null ? "短剧" : title;
+        epIndex = 0;
+        epFailCount = 0;
+        showOsd(seriesTitle + " · " + epLabel(0));
+        new Thread(new Runnable() { public void run() { playCurrentEpisode(); } }).start();
+    }
+
+    String epLabel(int i) {
+        if (i >= 0 && i < epNames.length && epNames[i] != null && epNames[i].length() > 0) {
+            return epNames[i];
+        }
+        return "第 " + (i + 1) + " 集";
+    }
+
+    void playCurrentEpisode() {
+        if (epIndex < 0 || epIndex >= epUrls.length) { finish(); return; }
+        final String url = epUrls[epIndex];
+        movieTitle = seriesTitle + " · " + epLabel(epIndex);
+        postOsd(movieTitle);
+        boolean ok = playUrl(url, MOVIE_SOUND_TIMEOUT_MS);
+        if (ok) {
+            epFailCount = 0;
+            postTip(null);
+            Log.i(TAG, "drama playing " + movieTitle);
+            return;
+        }
+        // 这一集起不来就跳下一集（短剧分集多，个别坏链很常见）
+        epFailCount++;
+        Log.w(TAG, "drama ep failed " + movieTitle + " (" + epFailCount + ")");
+        if (epFailCount >= 3) {
+            postTip("这几集都播不了，先停一下");
+            return;
+        }
+        advanceEpisode();
+    }
+
+    /** 播完一集：还有下一集就接着播，本季放完就拉下一季 */
+    void onEpisodeDone() {
+        if (!dramaMode) return;
+        Log.i(TAG, "drama ep done " + epIndex + "/" + epUrls.length);
+        advanceEpisode();
+    }
+
+    void advanceEpisode() {
+        if (epIndex + 1 < epUrls.length) {
+            epIndex++;
+            new Thread(new Runnable() { public void run() { playCurrentEpisode(); } }).start();
+            return;
+        }
+        // 本季到底了：有下一季就无缝接上
+        if (nextSeasonId != null && nextSeasonId.length() > 0) {
+            postTip("本季完，接着下一季…");
+            new Thread(new Runnable() { public void run() { loadNextSeason(); } }).start();
+            return;
+        }
+        Log.i(TAG, "drama finished: " + seriesTitle);
+        postOsd("看完了");
+        ui.postDelayed(new Runnable() { public void run() { finish(); } }, 1500);
+    }
+
+    void loadNextSeason() {
+        String b = "";
+        try { b = AssistantService.movieServiceStatic(); } catch (Exception ignored) {}
+        if (b.length() == 0) b = "http://192.168.2.200:8897";
+        DramaClient.Detail d = new DramaClient(b).detail(nextSeasonId, dramaSource);
+        if (d.eps.isEmpty()) {
+            Log.w(TAG, "next season empty: " + nextSeasonId);
+            postOsd("看完了");
+            ui.postDelayed(new Runnable() { public void run() { finish(); } }, 1500);
+            return;
+        }
+        epUrls = new String[d.eps.size()];
+        epNames = new String[d.eps.size()];
+        for (int i = 0; i < d.eps.size(); i++) {
+            epUrls[i] = d.eps.get(i).url;
+            epNames[i] = d.eps.get(i).name;
+        }
+        nextSeasonId = d.nextId == null ? "" : d.nextId;
+        epIndex = 0;
+        epFailCount = 0;
+        if (d.name != null && d.name.length() > 0) {
+            seriesTitle = d.name;
+            if (d.season > 0) seriesTitle = d.name + "（第" + d.season + "季）";
+        }
+        Log.i(TAG, "drama next season: " + seriesTitle + " eps=" + epUrls.length);
+        playCurrentEpisode();
+    }
+
+    /** 语音「下一集 / 上一集」 */
+    public static String skipEpisode(boolean forward) {
+        final TvActivity a = instance;
+        if (a == null || !a.dramaMode) return null;
+        if (forward) {
+            if (a.epIndex + 1 >= a.epUrls.length && (a.nextSeasonId == null || a.nextSeasonId.length() == 0)) {
+                return "已经是最后一集了。";
+            }
+        } else {
+            if (a.epIndex <= 0) return "已经是第一集了。";
+            a.epIndex--;
+        }
+        final boolean fwd = forward;
+        a.runOnUiThread(new Runnable() { public void run() {
+            a.postOsd(fwd ? "下一集" : "上一集");
+        }});
+        new Thread(new Runnable() { public void run() {
+            if (fwd) a.advanceEpisode();
+            else a.playCurrentEpisode();
+        }}).start();
+        int n = forward ? a.epIndex + 1 : a.epIndex + 1;
+        return "第 " + n + " 集。";
+    }
+
+    public static boolean isDramaPlaying() {
+        TvActivity a = instance;
+        return a != null && a.dramaMode;
+    }
+
     /** 停止电影并关闭界面 */
     public static boolean closeMovie() {
         final TvActivity a = instance;
@@ -197,6 +366,20 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
             try { a.finish(); } catch (Exception ignored) {}
         }});
         return true;
+    }
+
+    /**
+     * 关掉这个界面，不管它是在放片还是只挂着一张「正在找」的等待画面。
+     *
+     * 交给红果播之后必须收掉：那张等待画面被红果盖在后面，用户一旦退出红果
+     * 就会看到一张定格的「正在找短剧：xxx」，像卡住了。
+     */
+    public static void closeUi() {
+        final TvActivity a = instance;
+        if (a == null) return;
+        a.runOnUiThread(new Runnable() { public void run() {
+            try { a.movieMode = false; a.finish(); } catch (Exception ignored) {}
+        }});
     }
 
     /** 若界面已打开，直接切台；返回是否处理成功 */
@@ -263,7 +446,11 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
             p.setOnErrorListener(new MediaPlayer.OnErrorListener() {
                 public boolean onError(MediaPlayer m, int w, int e) {
                     Log.e(TAG, "mp error " + w + "/" + e);
+                    boolean wasPlaying = prepared;
                     synchronized (lock) { ok[0] = false; lock.notifyAll(); }
+                    // 放到一半断流（短剧常见：中继超时/源端掐线）就跳下一集，
+                    // 别停在黑屏上等用户自己发现
+                    if (dramaMode && wasPlaying) onEpisodeDone();
                     return true;
                 }
             });
@@ -286,6 +473,12 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
                 Log.e(TAG, "no video track decoded, treat as failure");
                 releasePlayer();
                 return false;
+            }
+            // 短剧：播完自动接下一集
+            if (dramaMode && mp == p) {
+                p.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                    public void onCompletion(MediaPlayer m) { onEpisodeDone(); }
+                });
             }
             return true;
         } catch (Exception e) {
@@ -401,15 +594,47 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
 
     @Override public boolean onKeyDown(int code, KeyEvent e) {
         if (code == KeyEvent.KEYCODE_BACK) { finish(); return true; }
+        // 遥控器/键盘：左右键切集（短剧一集两分钟，实体操作比语音更快）
+        if (dramaMode) {
+            if (code == KeyEvent.KEYCODE_DPAD_RIGHT || code == KeyEvent.KEYCODE_MEDIA_NEXT) {
+                advanceEpisode();
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
+                if (epIndex > 0) {
+                    epIndex--;
+                    new Thread(new Runnable() { public void run() { playCurrentEpisode(); } }).start();
+                }
+                return true;
+            }
+        }
+        if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+            String r = togglePause();
+            if (r != null) return true;
+        }
         return super.onKeyDown(code, e);
     }
 
     @Override public void onNewIntent(Intent i) {
         super.onNewIntent(i);
+        String[] eus = i.getStringArrayExtra(EXTRA_EP_URLS);
+        if (eus != null && eus.length > 0) {
+            String t = i.getStringExtra(EXTRA_TITLE);
+            beginDrama(eus, i.getStringArrayExtra(EXTRA_EP_NAMES),
+                    i.getStringExtra(EXTRA_NEXT_SEASON),
+                    i.getStringExtra(EXTRA_DRAMA_SOURCE),
+                    t == null ? "短剧" : t);
+            return;
+        }
         String url = i.getStringExtra(EXTRA_URL);
         if (url != null && url.length() > 0) {
             String t = i.getStringExtra(EXTRA_TITLE);
             movieMode = true;
+            // 从短剧切到电影：必须清掉连播状态，否则这部片放完会接着播上一部短剧
+            dramaMode = false;
+            epUrls = new String[0];
+            epNames = new String[0];
+            nextSeasonId = "";
             movieTitle = (t != null && t.length() > 0) ? t : "电影";
             channel = "";
             showOsd(movieTitle);
