@@ -71,8 +71,51 @@ public class AssistantService extends Service {
         if (wakeReady) { try { wakePool.play(wakeSoundId, 1.0f, 1.0f, 1, 0, 1.0f); } catch (Exception ignored) {} }
     }
 
+    /**
+     * 静音方式必须是「音量降到 1」而不是 0。
+     *
+     * 原因：setStreamVolume(stream, 0) 会让 Android 给该流打上 Muted=true 标记，
+     * 之后即使把音量改回非 0，Muted 标记也不会自动清除。而天猫精灵的
+     * Key_AGUI_MMI_WAKEUP 判定「设备静音」读的正是这个标记，一旦为 true 就
+     * 拒绝唤醒并刷日志「设备禁止唤醒：开机向导没有跳过或协议没有签署或静音」。
+     *
+     * 音量 1（满量程 100）实际输出已接近无声，既压住精灵播报又不触发禁唤醒。
+     */
+    static final int SILENT_VOL = 1;
+
+    /** 这几条流必须保持非静音状态，否则精灵会判定设备静音 */
+    static final int[] KEEP_UNMUTED = {
+            AudioManager.STREAM_MUSIC,
+            AudioManager.STREAM_SYSTEM,
+            AudioManager.STREAM_NOTIFICATION,
+            AudioManager.STREAM_RING,
+            STREAM_TTS
+    };
+
+    /** 清除历史遗留的 Muted 标记（之前用音量 0 静音留下的后遗症） */
+    void clearMuteFlags() {
+        for (int s = 0; s <= 10; s++) {
+            try { am.setStreamMute(s, false); } catch (Exception ignored) {}
+        }
+    }
+
+    /**
+     * 把所有该压的流设成 1。
+     * 只在音量确实被改动时才写回，避免每 3 秒刷一次音频日志把关键日志淹没。
+     * setStreamMute 已废弃且调用会刷 W 级日志，因此只在首次启动时清一次，
+     * 之后靠「音量不为 0」来保证 Muted 标记不会被重新置上。
+     */
+    void silenceStreams() {
+        for (int s : KEEP_UNMUTED) {
+            try {
+                if (am.getStreamVolume(s) != SILENT_VOL) am.setStreamVolume(s, SILENT_VOL, 0);
+            } catch (Exception ignored) {}
+        }
+    }
+
     void applyAudio() {
-        try { am.setStreamVolume(STREAM_TTS, 0, 0); } catch (Exception e) { Log.e(TAG, "mute", e); }
+        clearMuteFlags();
+        silenceStreams();
         try { am.setStreamVolume(AudioManager.STREAM_ALARM, 80, 0); } catch (Exception ignored) {}
     }
 
@@ -80,13 +123,13 @@ public class AssistantService extends Service {
     void applyAudioOnce() {
         if (audioApplied) return;
         audioApplied = true;
-        try { am.setStreamVolume(AudioManager.STREAM_ALARM, 80, 0); } catch (Exception ignored) {}
+        applyAudio();
     }
 
     void startMuteLoop() {
         Thread t = new Thread(new Runnable() { public void run() {
             while (true) {
-                try { am.setStreamVolume(STREAM_TTS, 0, 0); } catch (Exception ignored) {}
+                silenceStreams();
                 try { Thread.sleep(3000); } catch (Exception ignored) {}
             }
         }});
@@ -131,6 +174,7 @@ public class AssistantService extends Service {
     }
 
     public int onStartCommand(Intent i, int f, int id) {
+        Log.i(TAG, "onStartCommand, hasText=" + (i != null && i.hasExtra("text")));
         applyAudioOnce();
         reloadConfigIfChanged();
         if (i != null && i.hasExtra("text")) {
