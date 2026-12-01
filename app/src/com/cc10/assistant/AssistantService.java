@@ -23,6 +23,10 @@ public class AssistantService extends Service {
     int wakeSoundId;
     volatile boolean wakeReady = false;
     volatile boolean wakeAcked = false;
+    volatile long wakeAckTime = 0;
+    static final long WAKE_ACK_TIMEOUT_MS = 15000L;
+    volatile boolean audioApplied = false;
+    volatile long cfgMtime = -1;
     JSONArray chatHistory = new JSONArray();
     long lastChatTime = 0;
 
@@ -30,6 +34,7 @@ public class AssistantService extends Service {
         super.onCreate();
         am = (AudioManager) getSystemService(AUDIO_SERVICE);
         loadConfig();
+        try { cfgMtime = new File(getFilesDir(), "config.json").lastModified(); } catch (Exception ignored) {}
         startForeground(1, buildNotification("喊天猫精灵+问题即可对话"));
         applyAudio();
         music = new MusicPlayer(am, cfg("music_url", "http://192.168.2.221:2233"), cfg("music_token", ""));
@@ -48,6 +53,13 @@ public class AssistantService extends Service {
 
     void applyAudio() {
         try { am.setStreamVolume(STREAM_TTS, 0, 0); } catch (Exception e) { Log.e(TAG, "mute", e); }
+        try { am.setStreamVolume(AudioManager.STREAM_ALARM, 80, 0); } catch (Exception ignored) {}
+    }
+
+    /** 只在服务启动时设定一次闹钟音量，避免覆盖用户手动调节 */
+    void applyAudioOnce() {
+        if (audioApplied) return;
+        audioApplied = true;
         try { am.setStreamVolume(AudioManager.STREAM_ALARM, 80, 0); } catch (Exception ignored) {}
     }
 
@@ -77,8 +89,30 @@ public class AssistantService extends Service {
 
     String cfg(String k, String def) { return cfg.optString(k, def); }
 
+    /** 配置热重载：config.json 变更后无需重启服务 */
+    void reloadConfigIfChanged() {
+        try {
+            File f = new File(getFilesDir(), "config.json");
+            if (!f.exists()) return;
+            long m = f.lastModified();
+            if (m == cfgMtime) return;
+            JSONObject old = cfg;
+            loadConfig();
+            cfgMtime = m;
+            if (!cfg.optString("music_url", "").equals(old.optString("music_url", ""))
+                    || !cfg.optString("music_token", "").equals(old.optString("music_token", ""))) {
+                if (music != null) {
+                    music.release();
+                    music = new MusicPlayer(am, cfg("music_url", "http://192.168.2.221:2233"), cfg("music_token", ""));
+                }
+            }
+            Log.i(TAG, "config reloaded");
+        } catch (Exception e) { Log.e(TAG, "reload", e); }
+    }
+
     public int onStartCommand(Intent i, int f, int id) {
-        applyAudio();
+        applyAudioOnce();
+        reloadConfigIfChanged();
         if (i != null && i.hasExtra("text")) {
             final String t = i.getStringExtra("text");
             if (t != null && t.trim().length() > 0) exec.submit(new Runnable() { public void run() {
@@ -99,10 +133,14 @@ public class AssistantService extends Service {
                     String marker = "finish=1, asr=";
                     String lastSession = "";
                     while ((line = r.readLine()) != null) {
-                        if (line.contains("dirty=\u5929\u732b\u7cbe\u7075") && !wakeAcked) {
-                            wakeAcked = true;
-                            Log.i(TAG, "wake -> play ack");
-                            playWake();
+                        if (line.contains("dirty=\u5929\u732b\u7cbe\u7075")) {
+                            long now = System.currentTimeMillis();
+                            if (!wakeAcked || now - wakeAckTime > WAKE_ACK_TIMEOUT_MS) {
+                                wakeAcked = true;
+                                wakeAckTime = now;
+                                Log.i(TAG, "wake -> play ack");
+                                playWake();
+                            }
                         }
                         int idx = line.indexOf(marker);
                         if (idx >= 0) {
@@ -134,6 +172,7 @@ public class AssistantService extends Service {
     void handle(final String text) {
         exec.submit(new Runnable() { public void run() {
             try {
+                reloadConfigIfChanged();
                 Log.i(TAG, "query: " + text);
                 if (text.contains("换个话题") || text.contains("重新开始") || text.contains("清除记忆") || text.contains("忘记之前")) {
                     chatHistory = new JSONArray();
@@ -156,8 +195,13 @@ public class AssistantService extends Service {
     }
 
     boolean isControl(String t) {
+        // 只有音乐正在播时，控制词才有意义
+        if (!music.isActive()) return false;
+        // 疑问句不当作控制指令（如「为什么会停止」）
+        if (t.contains("吗") || t.contains("为什么") || t.contains("怎么") || t.contains("什么")) return false;
+        if (t.length() > 12) return false;
         return t.contains("停止") || t.contains("暂停") || t.contains("下一首") || t.contains("上一首")
-                || t.contains("继续播放") || t.contains("别唱了") || t.contains("关闭音乐");
+                || t.contains("继续播放") || t.contains("别唱了") || t.contains("关闭音乐") || t.contains("别放了");
     }
 
     void doControl(String t) {
@@ -169,8 +213,14 @@ public class AssistantService extends Service {
     }
 
     boolean isMusic(String t) {
-        return t.contains("听") || t.contains("播放") || t.contains("歌单") || t.contains("来一首")
-                || t.contains("放一首") || t.contains("音乐") || t.contains("的歌");
+        // 排除「听」的常见非点歌用法，避免闲聊被误判
+        if (t.contains("听说") || t.contains("听不懂") || t.contains("听起来")
+                || t.contains("听写") || t.contains("打听") || t.contains("医生听")) return false;
+        if (t.contains("播放") || t.contains("歌单") || t.contains("音乐") || t.contains("唱歌")
+                || t.contains("来一首") || t.contains("放一首") || t.contains("换一首")) return true;
+        if (t.contains("想听") || t.contains("我要听") || t.contains("给我听") || t.contains("给我放")) return true;
+        // 单独一个「听」必须同时出现「歌」才算点歌
+        return t.contains("听") && t.contains("歌");
     }
 
     void handleMusic(String text) throws Exception {
@@ -217,7 +267,7 @@ public class AssistantService extends Service {
         body.put("enable_thinking", false);
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setRequestMethod("POST");
-        c.setConnectTimeout(10000); c.setReadTimeout(60000);
+        c.setConnectTimeout(5000); c.setReadTimeout(20000);
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "application/json");
         if (key.length() > 0) c.setRequestProperty("Authorization", "Bearer " + key);
@@ -254,7 +304,7 @@ public class AssistantService extends Service {
         body.put("enable_thinking", false);
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setRequestMethod("POST");
-        c.setConnectTimeout(10000); c.setReadTimeout(60000);
+        c.setConnectTimeout(5000); c.setReadTimeout(20000);
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "application/json");
         if (key.length() > 0) c.setRequestProperty("Authorization", "Bearer " + key);
@@ -277,16 +327,33 @@ public class AssistantService extends Service {
         if (text == null || text.trim().length() == 0) return;
         String base = cfg("tts_url", "http://192.168.2.221:5050/tts");
         String voice = cfg("tts_voice", "zh-CN-XiaoxiaoNeural");
+        // 固定话术缓存：同一句 + 同一音色只合成一次
+        String hash = Integer.toHexString((voice + "|" + text).hashCode());
+        File cacheDir = new File(getCacheDir(), "ttscache");
+        if (!cacheDir.exists()) cacheDir.mkdirs();
+        File f = new File(cacheDir, hash + ".mp3");
+        if (f.exists() && f.length() > 1024) {
+            Log.i(TAG, "tts cache hit");
+            play(f);
+            return;
+        }
         String u = base + "?text=" + URLEncoder.encode(text, "UTF-8") + "&voice=" + URLEncoder.encode(voice, "UTF-8");
         HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
-        c.setConnectTimeout(10000); c.setReadTimeout(60000);
+        c.setConnectTimeout(5000); c.setReadTimeout(15000);
         InputStream is = c.getInputStream();
-        File f = new File(getCacheDir(), "tts.mp3");
-        FileOutputStream fo = new FileOutputStream(f);
+        File tmp = new File(getCacheDir(), "tts_tmp.mp3");
+        FileOutputStream fo = new FileOutputStream(tmp);
         byte[] buf = new byte[8192]; int n;
         while ((n = is.read(buf)) > 0) fo.write(buf, 0, n);
         fo.close(); is.close();
-        play(f);
+        if (tmp.length() > 1024) {
+            if (f.exists()) f.delete();
+            tmp.renameTo(f);
+            play(f);
+        } else {
+            tmp.delete();
+            throw new IOException("tts empty");
+        }
     }
 
     synchronized void play(File f) throws Exception {
@@ -302,8 +369,11 @@ public class AssistantService extends Service {
             public boolean onError(MediaPlayer m, int what, int extra) { latch.countDown(); return true; }
         });
         mp.prepare();
+        int dur = 0;
+        try { dur = mp.getDuration(); } catch (Exception ignored) {}
+        long waitSec = dur > 0 ? dur / 1000 + 15 : 60;
         mp.start();
-        latch.await(120, TimeUnit.SECONDS);
+        latch.await(waitSec, TimeUnit.SECONDS);
         try { mp.release(); } catch (Exception ignored) {}
         mp = null;
     }
