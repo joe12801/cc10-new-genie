@@ -18,6 +18,10 @@ public class MusicPlayer {
     List<String[]> queue = new ArrayList<String[]>();
     int index = -1;
     volatile boolean active = false;
+    /** 每次起播自增，用于让上一条看门狗线程失效 */
+    volatile int playSeq = 0;
+    /** 起播后 5 秒还没声音就判定失败 */
+    static final long SOUND_TIMEOUT_MS = 5000;
 
     public MusicPlayer(AudioManager am, String base, String token) {
         this.am = am; this.base = base; this.token = token;
@@ -49,6 +53,7 @@ public class MusicPlayer {
         Log.i(TAG, "play [" + index + "] " + s[1] + " - " + s[0]);
         String url = fetchAudioUrl(s[0], s[1]);
         if (url == null || url.length() == 0) { Log.e(TAG, "no url, skip"); next(); return; }
+        final int seq = ++playSeq;
         try {
             if (mp != null) { try { mp.release(); } catch (Exception ignored) {} mp = null; }
             mp = new MediaPlayer();
@@ -61,10 +66,31 @@ public class MusicPlayer {
                 public boolean onError(MediaPlayer m, int w, int e) { Log.e(TAG, "mp error " + w + "/" + e); next(); return true; }
             });
             mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-                public void onPrepared(MediaPlayer m) { m.start(); }
+                public void onPrepared(MediaPlayer m) { m.start(); watchSound(seq); }
             });
             mp.prepareAsync();
         } catch (Exception e) { Log.e(TAG, "play", e); next(); }
+    }
+
+    /** 起播后 5 秒没有声音（进度一直为 0）→ 音源没缓存成功，停掉换下一首 */
+    void watchSound(final int seq) {
+        new Thread(new Runnable() {
+            public void run() {
+                long end = System.currentTimeMillis() + SOUND_TIMEOUT_MS;
+                while (System.currentTimeMillis() < end) {
+                    if (seq != playSeq || !active) return;
+                    try {
+                        MediaPlayer p = mp;
+                        if (p != null && p.getCurrentPosition() > 0) return; // 已出声
+                    } catch (Exception e) { return; }
+                    try { Thread.sleep(250); } catch (InterruptedException e) { return; }
+                }
+                if (seq != playSeq || !active) return;
+                Log.e(TAG, "no sound in " + SOUND_TIMEOUT_MS + "ms, stop and skip");
+                try { if (mp != null) { mp.stop(); mp.release(); mp = null; } } catch (Exception ignored) {}
+                next();
+            }
+        }, "music-watch").start();
     }
 
     String fetchAudioUrl(String song, String singer) {

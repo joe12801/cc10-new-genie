@@ -19,6 +19,9 @@ public class AssistantService extends Service {
     JSONObject cfg = new JSONObject();
     MediaPlayer mp;
     MusicPlayer music;
+    LiveTv live;
+    /** 供 TvActivity 复用的单例引用（界面与语音共用同一份频道列表） */
+    static volatile LiveTv liveRef;
     android.media.SoundPool wakePool;
     int wakeSoundId;
     volatile boolean wakeReady = false;
@@ -58,6 +61,15 @@ public class AssistantService extends Service {
         startForeground(1, buildNotification("喊天猫精灵+问题即可对话"));
         applyAudio();
         music = new MusicPlayer(am, cfg("music_url", "http://192.168.2.221:2233"), cfg("music_token", ""));
+        live = new LiveTv(am, cfg("tv_playlist", "http://192.168.2.200:8898/live.m3u"));
+        live.setContext(this);
+        live.setFallback(cfg("tv_playlist_fallback", "http://192.168.2.221:8899/m3u"));
+        liveRef = live;
+        Thread lt = new Thread(new Runnable() { public void run() {
+            try { live.load(); } catch (Exception e) { Log.e(TAG, "live preload", e); }
+        }});
+        lt.setDaemon(true);
+        lt.start();
         wakePool = new android.media.SoundPool(2, AudioManager.STREAM_ALARM, 0);
         wakePool.setOnLoadCompleteListener(new android.media.SoundPool.OnLoadCompleteListener() {
             public void onLoadComplete(android.media.SoundPool sp, int sampleId, int status) { wakeReady = (status == 0); }
@@ -168,6 +180,11 @@ public class AssistantService extends Service {
                     music.release();
                     music = new MusicPlayer(am, cfg("music_url", "http://192.168.2.221:2233"), cfg("music_token", ""));
                 }
+            }
+            if (live != null && !cfg.optString("tv_playlist", "").equals(old.optString("tv_playlist", ""))) {
+                live.setPlaylistUrl(cfg("tv_playlist", "http://192.168.2.221:8899/m3u"));
+                final LiveTv lv = live;
+                new Thread(new Runnable() { public void run() { lv.load(); } }).start();
             }
             Log.i(TAG, "config reloaded");
         } catch (Exception e) { Log.e(TAG, "reload", e); }
@@ -393,7 +410,16 @@ public class AssistantService extends Service {
                     return;
                 }
                 if (isControl(text)) { awaitingOfficial = false; doControl(text); return; }
-                if (isMusic(text)) { awaitingOfficial = false; handleMusic(text); return; }
+                if (isTvControl(text)) { awaitingOfficial = false; doTvControl(text); return; }
+                if (isTv(text)) { awaitingOfficial = false; handleTv(text); return; }
+                if (isMusic(text)) {
+                    awaitingOfficial = false;
+                    // music_mode=official：放歌整体交给天猫精灵自带技能（酷狗曲库 + 原生播放器），
+                    // 我们不插手，避免两个播放器抢音频焦点导致互相打断。
+                    if ("official".equals(cfg("music_mode", "self"))) return;
+                    handleMusic(text);
+                    return;
+                }
                 boolean wasPlaying = music.isPlaying();
                 if (wasPlaying) music.pause();
                 // 实时数据类问题（天气/股票/限行等）交给天猫精灵官方技能，
@@ -424,8 +450,188 @@ public class AssistantService extends Service {
         }});
     }
 
+    // ==================== 电视直播 ====================
+
+    /** 电视直播相关说法：包含「电视」「直播」「卫视」「台」等，或含已知频道名 */
+    boolean isTv(String t) {
+        if (t == null) return false;
+        // 明确排除：点歌、天气等
+        if (t.contains("天气") || t.contains("气温")) return false;
+        if (t.contains("电视机") && !t.contains("看")) return false;
+        boolean key = t.contains("电视") || t.contains("直播") || t.contains("卫视")
+                || t.contains("看台") || t.contains("换台") || t.contains("频道")
+                || t.contains("新闻联播") || t.contains("珠江台") || t.contains("广东台")
+                || t.contains("体育台") || t.contains("少儿台");
+        if (key) return true;
+        // 直接说出频道名，如「广东卫视」（已由上一条覆盖）、「广州综合」「大湾区卫视」
+        if (live != null) {
+            for (String name : live.channels.keySet()) {
+                if (t.contains(name)) return true;
+            }
+        }
+        return false;
+    }
+
+    /** 直播播放中的控制词 */
+    boolean isTvControl(String t) {
+        if (TvActivity.instance == null && (live == null || !live.isActive())) return false;
+        if (t.contains("吗") || t.contains("为什么") || t.contains("怎么")) return false;
+        if (t.length() > 14) return false;
+        return t.contains("关掉") || t.contains("关闭") || t.contains("停止") || t.contains("退出")
+                || t.contains("暂停") || t.contains("继续") || t.contains("下一个台") || t.contains("上一个台")
+                || t.contains("换台") || t.contains("换个台") || t.contains("下一台") || t.contains("上一台")
+                || t.contains("换一个") || t.contains("别看了");
+    }
+
+    void doTvControl(String t) {
+        final boolean inTv = TvActivity.instance != null;
+        try {
+            if (t.contains("下一个台") || t.contains("下一台") || t.contains("换台") || t.contains("换个台") || t.contains("换一个")) {
+                String n = live.switchInSameGroup(1);
+                if (n != null && inTv) TvActivity.switchTo(n);
+                speak(n == null ? "没有别的台了。" : "好的，" + n + "。");
+            } else if (t.contains("上一个台") || t.contains("上一台")) {
+                String n = live.switchInSameGroup(-1);
+                if (n != null && inTv) TvActivity.switchTo(n);
+                speak(n == null ? "没有别的台了。" : "好的，" + n + "。");
+            } else if (t.contains("暂停")) {
+                live.pause(); speak("已暂停。");
+            } else if (t.contains("继续")) {
+                live.resume(); speak("继续播放。");
+            } else {
+                String cur = live.current();
+                live.stop();
+                if (inTv) {
+                    try { TvActivity.instance.finish(); } catch (Exception ignored) {}
+                }
+                speak(cur.length() > 0 ? "已关闭" + cur + "。" : "已关闭电视直播。");
+            }
+        } catch (Exception e) { Log.e(TAG, "tvControl", e); }
+    }
+
+    /** 处理看电视请求：先从话里取出频道名，匹配播放列表 */
+    void handleTv(String text) throws Exception {
+        if (live == null) { speak("电视功能没有启用。"); return; }
+        // 列表可能过期（iptv-api 定时更新），超过 10 分钟或为空则重拉
+        if (live.channels.isEmpty()
+                || System.currentTimeMillis() - live.lastRefresh > LiveTv.REFRESH_MS) {
+            live.load();
+        }
+        if (live.channels.isEmpty()) { speak("还没拿到频道列表，稍后再试试。"); return; }
+
+        String name = live.matchChannel(text);
+        if (name == null) {
+            // 没说具体频道，则先用大模型从话里提取（兼容「我想看广东的新闻台」这类说法）
+            name = live.matchChannel(extractTvChannel(text));
+        }
+        if (name == null) {
+            String cur = live.current();
+            if (cur.length() > 0) { speak("现在放的是" + cur + "，你想换哪个台？"); return; }
+            speak("你想看哪个台？可以说广东卫视、珠江台、体育台。");
+            return;
+        }
+
+        boolean wasMusic = music.isActive();
+        if (wasMusic) music.stop();
+
+        /*
+         * 画面交给 nPlayer 播放：
+         *  - 它自带 ijkplayer/FFmpeg，能跟随 302 反盗链跳转，容错远好于系统 MediaPlayer
+         *  - 支持 VIEW Intent 直接传 URL，可由语音直接唤起，无需进 App 菜单
+         * 系统 MediaPlayer 不跟随 302，且裸 MediaPlayer 无 Surface 时只出声不出画。
+         */
+        final String target = name;
+        String url = pickUrl(name);
+        if (url == null || url.length() == 0) { speak("没有找到" + name + "的地址。"); return; }
+
+        speak("好的，正在为你播放" + name + "。");
+        boolean ok = false;
+        if (LiveTv.needReferer(url)) {
+            // 官方源要带 Referer，只有自带界面能做到（nPlayer 的 VIEW Intent 传不了请求头）
+            try {
+                if (!TvActivity.switchTo(target)) TvActivity.open(this, target);
+                ok = true;
+            } catch (Exception e) { Log.e(TAG, "open tv(app)", e); }
+        }
+        if (!ok && cfg("tv_player", "nplayer").equals("nplayer")) ok = openWithNPlayer(url);
+        if (!ok) {
+            try {
+                if (!TvActivity.switchTo(target)) TvActivity.open(this, target);
+                ok = true;
+            } catch (Exception e) { Log.e(TAG, "open tv", e); }
+        }
+        if (!ok) speak("打开播放器失败。");
+    }
+
+    /** 取该频道的首选地址 */
+    String pickUrl(String name) {
+        try {
+            java.util.List<String> l = live.channels.get(name);
+            if (l == null || l.isEmpty()) return null;
+            // 优先选 https 且不含重定向端口的源
+            for (String u : l) if (u.startsWith("https")) return u;
+            return l.get(0);
+        } catch (Exception e) { return null; }
+    }
+
+    /** 用 nPlayer 打开播放地址（支持 VIEW Intent） */
+    boolean openWithNPlayer(String url) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(android.net.Uri.parse(url), "application/x-mpegURL");
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            i.setClassName("com.newin.nplayer.pro", "com.newin.nplayer.activities.BridgeActivity");
+            startActivity(i);
+            Log.i(TAG, "opened with nPlayer: " + url);
+            return true;
+        } catch (Exception e) {
+            Log.e(TAG, "nPlayer open fail", e);
+            // 包名不存在时退回系统选择器
+            try {
+                Intent i = new Intent(Intent.ACTION_VIEW);
+                i.setDataAndType(android.net.Uri.parse(url), "application/x-mpegURL");
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                return true;
+            } catch (Exception e2) { return false; }
+        }
+    }
+
+    /** 用大模型把口语化的说法抽成频道名 */
+    String extractTvChannel(String text) {
+        try {
+            String url = cfg("llm_url", "http://192.168.2.221:3065/v1/chat/completions");
+            String key = cfg("llm_key", "");
+            String model = cfg("llm_model", "deepseek-v4.1-flash");
+            String prompt = "从用户的话里提取他想看的电视频道名。用户说：「" + text + "」。"
+                    + "只输出频道名本身，不要任何解释。例如：广东卫视、CCTV-13、广东体育、大湾区卫视。"
+                    + "如果没提到具体频道，输出空字符串。";
+            JSONObject body = new JSONObject();
+            body.put("model", model);
+            JSONArray msgs = new JSONArray();
+            msgs.put(new JSONObject().put("role", "user").put("content", prompt));
+            body.put("messages", msgs);
+            body.put("max_tokens", 30);
+            body.put("enable_thinking", false);
+            HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(5000); c.setReadTimeout(12000);
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json");
+            if (key.length() > 0) c.setRequestProperty("Authorization", "Bearer " + key);
+            OutputStream os = c.getOutputStream();
+            os.write(body.toString().getBytes(StandardCharsets.UTF_8)); os.close();
+            InputStream is = c.getInputStream();
+            String resp = readAll(is); is.close();
+            String name = new JSONObject(resp).getJSONArray("choices").getJSONObject(0)
+                    .getJSONObject("message").getString("content").trim();
+            name = name.replace("\"", "").replace("《", "").replace("》", "").trim();
+            Log.i(TAG, "tv channel guess: " + name);
+            return name;
+        } catch (Exception e) { Log.e(TAG, "extractTvChannel", e); return ""; }
+    }
+
     boolean isControl(String t) {
-        // 只有音乐正在播时，控制词才有意义
         if (!music.isActive()) return false;
         // 疑问句不当作控制指令（如「为什么会停止」）
         if (t.contains("吗") || t.contains("为什么") || t.contains("怎么") || t.contains("什么")) return false;
