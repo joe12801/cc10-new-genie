@@ -525,10 +525,12 @@ public class AssistantService extends Service {
         Thread t = new Thread(new Runnable() { public void run() {
             // lastSession 提到外层：logcat 进程重启后不会重复处理同一 session
             String lastSession = "";
+            // 新一代 genie 的会话编号（跟上面 finish=1, asr= 那套不共用，单独记）
+            String lastDispatch = "";
             while (true) {
                 try {
                     // ActivityManager 只用来盯「官方把优酷/咪咕拉到前台」这件事
-                    java.lang.Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "logcat -v time NativeClientCallback:V VadStateMachine:V Websocket-gateway:V ActivityManager:I *:S"});
+                    java.lang.Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "logcat -v time NativeClientCallback:V VadStateMachine:V Websocket-gateway:V SessionDispatch:V SessionManager:V ActivityManager:I *:S"});
                     BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
                     String line;
                     String marker = "finish=1, asr=";
@@ -537,6 +539,36 @@ public class AssistantService extends Service {
                         // 并用刚才那句话改由我们自己的源播放（官方只给了片名 id，没法复用）
                         String vpkg = officialVideoPkg(line);
                         if (vpkg != null) onOfficialVideoStart(line, vpkg);
+                        // 新一代 genie（UI 换过一版）不再打 finish=1, asr= 了，识别
+                        // 文本改从 SessionDispatch 出：
+                        //   sessionId = 1967766, isFinished = 1, text = 我要看短剧万妖屠龙传
+                        // 挑 SessionDispatch 而不是 SessionManager，是因为这里已经把
+                        // 「天猫精灵」唤醒词剥掉了，而且一句会话只出一次最终结果；
+                        // isFinished=0 的那些是逐字增量（「我要看短」「我要看短剧」…），
+                        // 拿它们当指令会连着触发十几次。
+                        // 找不到这行时程序完全听不见——这就是「说了没反应」的真因。
+                        if (line.contains("SessionDispatch") && line.contains("isFinished = 1")) {
+                            java.util.regex.Matcher dm = java.util.regex.Pattern
+                                    .compile("sessionId = (\\d+), isFinished = 1, text = (.*)$")
+                                    .matcher(line);
+                            if (dm.find()) {
+                                String sid = dm.group(1);
+                                String dtext = dm.group(2).trim();
+                                // 光喊唤醒词也会凑出一句「天猫」，那不是指令
+                                boolean justWake = dtext.matches("^(天猫|天猫精灵|你好天猫|小精灵|啊|嗯)$");
+                                if (!sid.equals(lastDispatch) && dtext.length() >= 2 && !justWake) {
+                                    lastDispatch = sid;
+                                    wakeAcked = false;
+                                    officialReply = null;
+                                    lastOfficialText = "";
+                                    queryStartTime = System.currentTimeMillis();
+                                    querySeq++;
+                                    awaitingOfficial = true;
+                                    Log.i(TAG, "asr(dispatch): " + dtext);
+                                    handle(dtext);
+                                }
+                            }
+                        }
                         // 官方技能答复：三条路径从短到长，优先用最不易被 logcat 截断的
                         if (line.contains("asrToClient") && line.contains("{tts=")) {
                             // 形如 asrToClient = Bundle[{tts=文本, extra={...}}]
@@ -653,11 +685,40 @@ public class AssistantService extends Service {
                 if (isControl(text)) { awaitingOfficial = false; doControl(text); return; }
                 if (isTvControl(text)) { awaitingOfficial = false; doTvControl(text); return; }
                 if (isTv(text)) { awaitingOfficial = false; handleTv(text); return; }
+                // 关键词漏掉的交给模型判一次：「放个万妖图录传」里没有「短剧」二字，
+                // isDrama 会放过它，接着被 isMovie 的宽口径捞走，拿去苹果 CMS 搜
+                // 短剧当然搜不到；生僻剧名还会被 ASR 写成谐音（图录 → 屠龙）。
+                // 判出类型就以模型为准；判成闲聊/问答时也别再让关键词去猜片名，
+                // 「我看不懂这个」里的「看」不该当成点播。
+                String route = llmRoute(text);
+                boolean routeDone = false;
+                if (route.length() > 0) {
+                    int bar = route.indexOf('|');
+                    String it = bar > 0 ? route.substring(0, bar) : route;
+                    String ti = bar > 0 ? route.substring(bar + 1) : "";
+                    if (it.equals("drama")) {
+                        awaitingOfficial = false;
+                        handleDrama(text, ti);
+                        return;
+                    }
+                    if (it.equals("movie")) {
+                        awaitingOfficial = false;
+                        handleMovie(text);
+                        return;
+                    }
+                    if (it.equals("music")) {
+                        awaitingOfficial = false;
+                        if ("official".equals(cfg("music_mode", "self"))) return;
+                        handleMusic(text);
+                        return;
+                    }
+                    routeDone = true;   // 模型说不是点播，压住下面的关键词判断
+                }
                 // 短剧要排在电影前面：「我想看短剧万妖图录传」也含「看」，
                 // 落到 isMovie 里会拿去苹果CMS源搜，那边没有短剧。
-                if (isDrama(text)) { awaitingOfficial = false; handleDrama(text); return; }
-                if (isMovie(text)) { awaitingOfficial = false; handleMovie(text); return; }
-                if (isMusic(text)) {
+                if (!routeDone && isDrama(text)) { awaitingOfficial = false; handleDrama(text); return; }
+                if (!routeDone && isMovie(text)) { awaitingOfficial = false; handleMovie(text); return; }
+                if (!routeDone && isMusic(text)) {
                     awaitingOfficial = false;
                     // music_mode=official：放歌整体交给天猫精灵自带技能（酷狗曲库 + 原生播放器），
                     // 我们不插手，避免两个播放器抢音频焦点导致互相打断。
@@ -1013,8 +1074,14 @@ public class AssistantService extends Service {
      * 由 TvActivity 自己接下一集；本季放完它会带着 nextSeasonId 再回来要下一季。
      */
     void handleDrama(String text) throws Exception {
+        handleDrama(text, "");
+    }
+
+    /** knownName 由意图分类顺手给出（含谐音纠错），给了就不再重复问模型 */
+    void handleDrama(String text, String knownName) throws Exception {
         serviceBase = movieService();
-        String kw = llmExtractTitle(text);
+        String kw = knownName == null ? "" : knownName.trim();
+        if (kw.length() == 0) kw = llmExtractTitle(text);
         if (kw.length() == 0) kw = extractDramaName(text);
         if (kw.length() == 0) { speak("你想看哪部短剧？"); return; }
         movieFlowAt = System.currentTimeMillis();
@@ -2158,6 +2225,79 @@ public class AssistantService extends Service {
         JSONObject j = new JSONObject(resp);
         String out = j.getJSONArray("choices").getJSONObject(0).getJSONObject("message").optString("content", "");
         return out == null ? "" : out.trim();
+    }
+
+    /**
+     * 让大模型判「这句话想干什么」，代替关键词硬匹配。
+     *
+     * 关键词有两处必漏：
+     * 1. 「放个万妖图录传」里压根没有「短剧」二字，isDrama 返回 false，
+     *    接着落到 isMovie 拿苹果 CMS 去搜，那边没有短剧，只能报「没找到」；
+     * 2. 生僻剧名被 ASR 听成谐音（万妖图录传 → 万妖屠龙传），拿错名字去搜，
+     *    搜到的要么是别的剧，要么一条都没有。
+     * 这两件事规则补不了，交给模型一句话判完：要什么类型、名字是什么。
+     *
+     * 返回 "drama|万妖图录传" 这种形式，判不出来或超时返回空串，
+     * 调用方退回原来的关键词链路——所以断网也不会哑。
+     */
+    String llmRoute(String text) {
+        try {
+            final String t = text;
+            java.util.concurrent.FutureTask<String> task =
+                    new java.util.concurrent.FutureTask<String>(
+                            new java.util.concurrent.Callable<String>() {
+                                public String call() { return llmRouteBlocking(t); }
+                            });
+            llmExec.execute(task);
+            try {
+                return task.get(5, TimeUnit.SECONDS);
+            } catch (java.util.concurrent.TimeoutException te) {
+                task.cancel(true);
+                Log.w(TAG, "llm route timeout");
+                return "";
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "llm route failed", e);
+            return "";
+        }
+    }
+
+    String llmRouteBlocking(String text) {
+        try {
+            String sys = "你是电视语音助手的意图分类器。只输出一行 JSON，不要解释、不要代码块、不要引号包裹。\n"
+                    + "格式：{\"intent\":\"...\",\"title\":\"...\"}\n"
+                    + "intent 必须是以下之一：\n"
+                    + "  drama   想看短剧/微短剧（一集几分钟、几十上百集那种）\n"
+                    + "  movie   想看长视频：电影、电视剧、综艺、动漫（不是短剧）\n"
+                    + "  music   想听歌、放音乐\n"
+                    + "  volume  调音量（大声点、小声点、静音、音量调到N）\n"
+                    + "  control 播放控制（暂停、继续、上一集、下一集、跳到第N集、快进、快退、停止、退出）\n"
+                    + "  tv      对电视本身的操作（打开某个应用、关机、调亮度）\n"
+                    + "  chat    其他一切（闲聊、问问题、问天气、问时间）\n"
+                    + "title：只在 drama/movie/music 时填作品名本身，其余填空字符串。\n"
+                    + "重要：语音识别常把生僻名字写成同音字，例如「万妖图录传」被识别成\n"
+                    + "「万妖屠龙传」、「赘婿」被识别成「坠婿」、「斩神」被识别成「战神」。\n"
+                    + "如果 title 看着像谐音错字，请输出你认为正确的原名；拿不准就原样输出，\n"
+                    + "绝对不要编造一个不存在的新名字。";
+            String r = askLLMOnce(sys, text, 90);
+            if (r == null) return "";
+            int a = r.indexOf('{'), b = r.lastIndexOf('}');
+            if (a < 0 || b <= a) return "";
+            org.json.JSONObject j = new org.json.JSONObject(r.substring(a, b + 1));
+            String it = j.optString("intent", "").trim().toLowerCase();
+            String ti = j.optString("title", "").trim();
+            ti = ti.replace("《", "").replace("》", "").replace("\"", "").trim();
+            if (it.length() == 0) return "";
+            // title 只对这三类有意义，别的类型即便模型硬填也丢掉
+            boolean wantsTitle = it.equals("drama") || it.equals("movie") || it.equals("music");
+            if (!wantsTitle) ti = "";
+            if (ti.matches("^[（(【\\[]?\\s*(空|无|没有|暂无|null|none|n/a)\\s*[）)】\\]]?\\.?$")) ti = "";
+            Log.i(TAG, "llm route: " + it + " | " + ti);
+            return it + "|" + ti;
+        } catch (Exception e) {
+            Log.w(TAG, "llm route failed", e);
+            return "";
+        }
     }
 
     /**
