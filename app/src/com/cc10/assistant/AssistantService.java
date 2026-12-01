@@ -1120,12 +1120,15 @@ public class AssistantService extends Service {
         } else {
             say("正在播放" + it.label() + "。");
         }
-        // 改写过的播放列表（省略域名的绝对路径）内置播放器吃不下，会卡到超时，
-        // 直接交 nPlayer 秒开；夸克的代理列表同理，分片要带 cookie，只有 nPlayer 配合
-        // 服务端代理最稳（实测 166 分钟整片直接拖得动）。百度的整片 mp4 也走它：
-        // 只有 nPlayer 会老实按 Range 边下边播，内置播放器遇到慢源容易直接放弃。
-        if (it.url.contains("/hls?u=") || it.url.contains("/qc.m3u8")
-                || it.url.contains("/bd.mp4")) {
+        // 夸克的代理列表分片要带 cookie，只有 nPlayer 配合服务端代理最稳
+        // （实测 166 分钟整片直接拖得动）；百度的整片 mp4 也走它：只有 nPlayer
+        // 会老实按 Range 边下边播，内置播放器遇到慢源容易直接放弃。
+        //
+        // 采集站的 /hls 反过来 —— 先给内置播放器：分片已经由服务端代理成局域网
+        // 地址（/hs/<pid>/<n>.ts），MediaPlayer 拿得到完整绝对地址就能播，而且
+        // 这样语音暂停/继续还能用。解不了 12 秒看门狗会自动转 nPlayer（之前那
+        // 个「空等 110 秒」是分片路径没补全导致的，现在不会了）。
+        if (it.url.contains("/qc.m3u8") || it.url.contains("/bd.mp4")) {
             TvActivity.openExternal(this, it.url);
         } else {
             TvActivity.openUrl(this, it.name, it.url);
@@ -2434,10 +2437,13 @@ public class AssistantService extends Service {
                 // mp4 这类单文件直接交给播放器，能不能解由它判断
                 return url.toLowerCase().contains(".mp4") ? url : null;
             }
-            if (!needsRewrite(body, url)) return url;
-
+            // 一律过服务端代理，不再区分「播放器拼不拼得对」。
+            // 采集站每条分片都要新开一条 TLS 连接（实测 1.0~1.7 秒/片），
+            // 而一片只播 2~3 秒，握手吃掉一半时间，这才是卡的根子。
+            // 服务端 /hls 会把分片改写成 /hs/<pid>/<n>.ts，复用长连接 + 落盘缓存
+            // + 顺序预取（实测 0.09~0.33 秒/片），顺带也能拉自签证书的源。
             String proxied = movieService() + "/hls?u=" + URLEncoder.encode(url, "UTF-8");
-            Log.i(TAG, "playlist needs rewrite -> " + proxied);
+            Log.i(TAG, "playlist -> proxy: " + proxied);
             return proxied;
         } catch (Exception e) {
             Log.w(TAG, "prepare fail: " + url + " (" + e.getClass().getSimpleName() + ")");
