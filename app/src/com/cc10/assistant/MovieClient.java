@@ -29,6 +29,8 @@ public class MovieClient {
         public String epName = "";
         public String url = "";
         public int epCount = 0;
+        /** 服务端实测的下载速度（MB/s），只有百度源会填：非会员限速多少得让用户先知道 */
+        public double mbps = 0;
 
         public String label() {
             if (year != null && year.length() > 0) return name + "（" + year + "）";
@@ -54,6 +56,16 @@ public class MovieClient {
      */
     public List<Item> searchQuark(String wd) {
         return query("/quark/search?wd=", wd, 60000);
+    }
+
+    /**
+     * 百度网盘：用户点名「百度网盘」时才走。
+     *
+     * 服务端要转存分享、递归找片、取 dlink，还要实测一次速度（非会员被限到
+     * 0.17MB/s，得先说一声），所以给足 180 秒。
+     */
+    public List<Item> searchBaidu(String wd) {
+        return query("/bd/search?wd=", wd, 180000);
     }
 
     /** YouTube 片源的一条结果 */
@@ -176,6 +188,7 @@ public class MovieClient {
                 it.epName = e0.optString("name", "正片");
                 it.url = url;
                 it.epCount = eps.length();
+                it.mbps = o.optDouble("mbps", 0);
                 out.add(it);
             }
         } catch (Exception e) {

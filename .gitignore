@@ -33,3 +33,4 @@ __pycache__/
 qc_cache/
 yt_key.txt
 yt_ready.json
+bd_saved.json

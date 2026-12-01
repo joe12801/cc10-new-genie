@@ -45,6 +45,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import baidu_source
 import drama_service
 import quark_source
 
@@ -839,6 +840,7 @@ class H(BaseHTTPRequestHandler):
                     "drama": drama_service.health(conf),
                     "quark": {"login": quark_source.logged_in(),
                               "saved": len(quark_source._state())},
+                    "baidu": baidu_source.health(),
                     "stat": _stat,
                 })
                 return
@@ -903,6 +905,61 @@ class H(BaseHTTPRequestHandler):
                     self._json({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}, 502)
                     return
                 self._json({"ok": True, "wd": wd, "count": len(items), "items": items})
+                return
+
+            # ---------- 百度片源 ----------
+            # 百度给的是整片 mp4（不是 HLS），nPlayer 按 Range 边下边播，能拖。
+            # 代价是这个号被限速到 0.17MB/s，快进要等 —— 所以只在用户明确说
+            # 「百度网盘」时才走，绝不自动兜底。
+            if u.path == "/bd/search":
+                if not wd:
+                    self._json({"ok": False, "msg": "缺少 wd"}, 400)
+                    return
+                host = "http://" + (self.headers.get("Host") or ("127.0.0.1:%d" % PORT))
+                try:
+                    items = baidu_source.search(wd, host=host, limit=1, max_probe=4)
+                except Exception as e:
+                    self._json({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}, 502)
+                    return
+                self._json({"ok": True, "wd": wd, "count": len(items), "items": items})
+                return
+
+            if u.path == "/bd.mp4":
+                fid = (q.get("fid") or [""])[0].strip()
+                if not fid:
+                    self._json({"ok": False, "msg": "缺少 fid"}, 400)
+                    return
+                rng = self.headers.get("Range") or ""
+                try:
+                    resp = baidu_source.open_stream(fid, rng=rng)
+                except Exception as e:
+                    print("[baidu] 取流失败 %s: %s" % (fid, e))
+                    self.send_response(502)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                # 整片流式转发：6GB 的 4K 一次性读进内存会直接把服务打死
+                try:
+                    self.send_response(206 if resp.status == 206 else 200)
+                    self.send_header("Content-Type", resp.headers.get("Content-Type") or "video/mp4")
+                    for k in ("Content-Length", "Content-Range"):
+                        v = resp.headers.get(k)
+                        if v:
+                            self.send_header(k, v)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
                 return
 
             if u.path == "/qc.m3u8":

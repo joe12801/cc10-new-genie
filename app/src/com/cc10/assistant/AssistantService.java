@@ -813,6 +813,8 @@ public class AssistantService extends Service {
         if (t.contains("天气") || t.contains("气温") || t.contains("歌")) return false;
         if (isDrama(t)) return false;      // 短剧有自己的流程
         if (isYoutube(t)) return true;     // 「放个油管视频」不含「看」也要接住
+        // 「我要夸克网盘的沙丘2」「百度网盘里的沙丘2」——连动词都没有，但这就是点片
+        if (isQuark(t) || isBaidu(t)) return true;
         if (t.contains("电影") || t.contains("影片") || t.contains("片子")) return true;
         // 「我想看流浪地球」这类说法不含「电影」二字，但显然是在点片。
         // 电视、电视频道已在 isTv 里先一步拦掉，这里不会误伤。
@@ -952,8 +954,13 @@ public class AssistantService extends Service {
     /** 处理看电影请求：搜片 -> 取直链 -> 全屏播放 */
     void handleMovie(String text) throws Exception {        // 片名先用大模型抽，失败再退回规则切词（网络断了也还能用）
         serviceBase = movieService();
-        String kw = llmExtractTitle(text);
-        if (kw.length() == 0) kw = extractMovieName(text);
+        // 「用夸克网盘放沙丘2」里的「夸克网盘」不是片名，先剔掉再交给模型抽，
+        // 否则抽出来的标题会带上源头名字，搜什么都搜不到。
+        boolean wantBaidu = isBaidu(text);
+        boolean wantQuark = !wantBaidu && isQuark(text);
+        String clean = stripSourceWords(text);
+        String kw = llmExtractTitle(clean);
+        if (kw.length() == 0) kw = extractMovieName(clean);
         if (kw.length() == 0) { speak("你想看什么电影？"); return; }
         movieFlowAt = System.currentTimeMillis();
 
@@ -973,22 +980,45 @@ public class AssistantService extends Service {
         if (live != null) { try { live.stop(); } catch (Exception ignored) {} }
 
         MovieClient client = new MovieClient(movieService());
-        // 采集站优先（1080p、秒开）；配 movie_quark_first=1 时反过来，先找网盘 —— 
-        // 网盘的好处是采集站没有的片也能放，代价是非会员只有 480p。
-        boolean quarkFirst = "1".equals(cfg("movie_quark_first", "0"));
-        List<MovieClient.Item> items = quarkFirst ? client.searchQuark(kw) : client.search(kw);
-        if (quarkFirst && items.isEmpty()) items = client.search(kw);
+        // 语音里点名「夸克 / 网盘 / 百度网盘」就直接走对应网盘；否则采集站优先
+        // （1080p、秒开）。也可以配 movie_quark_first=1 全局反过来 —— 网盘能放
+        // 采集站没有的片，代价是非会员限速，所以默认不跟正常片源抢时间。
+        boolean quarkFirst = wantQuark || "1".equals(cfg("movie_quark_first", "0"));
+        List<MovieClient.Item> items;
+        if (wantBaidu) {
+            try { TvActivity.openLoading(this, "正在百度网盘找：" + kw); } catch (Exception ignored) {}
+            items = client.searchBaidu(kw);
+            if (items.isEmpty()) {
+                // 百度分享失效快、限速狠，找不到就换片源，别空手回「没找到」
+                Log.i(TAG, "baidu miss, fall back to vod: " + kw);
+                try { TvActivity.openLoading(this, "百度网盘没有，换片源找：" + kw); } catch (Exception ignored) {}
+                items = client.search(kw);
+            }
+        } else if (quarkFirst) {
+            if (wantQuark) { try { TvActivity.openLoading(this, "正在网盘找：" + kw); } catch (Exception ignored) {} }
+            items = client.searchQuark(kw);
+            if (items.isEmpty()) {
+                // 点名了网盘但网盘没有，别直接回「没找到」——悄悄换片源，播出来才算数
+                Log.i(TAG, "quark miss, fall back to vod: " + kw);
+                if (wantQuark) { try { TvActivity.openLoading(this, "网盘里没有，换片源找：" + kw); } catch (Exception ignored) {} }
+                items = client.search(kw);
+            }
+        } else {
+            items = client.search(kw);
+        }
         // 按模型给的片名没搜到，用规则切出来的再试一次（两边都可能有偏差）
         if (items.isEmpty()) {
-            String alt = extractMovieName(text);
+            String alt = extractMovieName(clean);
             if (alt.length() > 0 && !alt.equals(kw)) {
                 Log.i(TAG, "movie retry with rule title: " + alt);
-                items = client.search(alt);
+                items = wantBaidu ? client.searchBaidu(alt)
+                        : (wantQuark ? client.searchQuark(alt) : client.search(alt));
+                if (items.isEmpty()) items = client.search(alt);
             }
         }
         // 采集站没有的片，最后走夸克网盘。慢一些（要转存），但覆盖的是采集站缺的那部分，
         // 代价是非会员只能 480p —— 所以放在最后，不跟正常片源抢时间。
-        if (items.isEmpty()) {
+        if (items.isEmpty() && !quarkFirst) {
             Log.i(TAG, "movie not in vod, try quark: " + kw);
             try { TvActivity.openLoading(this, "采集站没有，正在找网盘：" + kw); } catch (Exception ignored) {}
             items = client.searchQuark(kw);
@@ -1047,15 +1077,35 @@ public class AssistantService extends Service {
         }
 
         Log.i(TAG, "movie: " + it.label() + " | " + it.source + " | " + it.url);
+        boolean fromQuark = it.url.contains("/qc.m3u8");
+        boolean fromBaidu = it.url.contains("/bd.mp4");
         if (MovieClient.looksLikeSeries(it)) {
             say("找到" + it.label() + "，从" + it.epName + "开始。");
+        } else if (wantBaidu && !fromBaidu) {
+            say("百度网盘里没有，用片源播放" + it.label() + "。");
+        } else if (wantQuark && !fromQuark) {
+            // 用户点名了网盘，但实际播的是采集站 —— 说清楚，免得他以为网盘通了
+            say("网盘里没有，用片源播放" + it.label() + "。");
+        } else if (fromBaidu) {
+            // 非会员限速是个硬事实，先报数字再播，用户拖进度条卡住时才知道不是坏了
+            int kb = (int) Math.round(it.mbps * 1024);
+            if (it.mbps > 0 && it.mbps < 0.3) {
+                say("正在从百度网盘播放" + it.label() + "，这个号限速每秒" + kb
+                        + "KB，是边下边放，快进要等一会儿。");
+            } else {
+                say("正在从百度网盘播放" + it.label() + "。");
+            }
+        } else if (fromQuark) {
+            say("正在从网盘播放" + it.label() + "。");
         } else {
             say("正在播放" + it.label() + "。");
         }
         // 改写过的播放列表（省略域名的绝对路径）内置播放器吃不下，会卡到超时，
         // 直接交 nPlayer 秒开；夸克的代理列表同理，分片要带 cookie，只有 nPlayer 配合
-        // 服务端代理最稳（实测 166 分钟整片直接拖得动）。
-        if (it.url.contains("/hls?u=") || it.url.contains("/qc.m3u8")) {
+        // 服务端代理最稳（实测 166 分钟整片直接拖得动）。百度的整片 mp4 也走它：
+        // 只有 nPlayer 会老实按 Range 边下边播，内置播放器遇到慢源容易直接放弃。
+        if (it.url.contains("/hls?u=") || it.url.contains("/qc.m3u8")
+                || it.url.contains("/bd.mp4")) {
             TvActivity.openExternal(this, it.url);
         } else {
             TvActivity.openUrl(this, it.name, it.url);
@@ -1068,6 +1118,51 @@ public class AssistantService extends Service {
         String s = t.toLowerCase();
         return s.contains("youtube") || s.contains("油管") || s.contains("优兔")
                 || s.contains("utube");
+    }
+
+    /**
+     * 话里点明了夸克 / 网盘。
+     *
+     * 这条是「用户指定源头」，跟采集站搜不到时的自动兜底不是一回事：说了就优先走，
+     * 搜不到再悄悄换片源。百度网盘不接 —— 非会员限速 0.04MB/s、转码 HLS 又 400，
+     * 实测放不动，说了也只会更慢。
+     */
+    boolean isQuark(String t) {
+        if (t == null) return false;
+        String s = t.toLowerCase();
+        if (s.contains("百度网盘") || s.contains("百度云")) return false;
+        return s.contains("夸克") || s.contains("网盘") || s.contains("云盘");
+    }
+
+    /**
+     * 话里点明了百度网盘。
+     *
+     * 「百度」两个字单独出现不算 —— 「百度一下」也是百度。得带上盘的说法，
+     * 或者配合「看/放/找」这类动作词。
+     */
+    boolean isBaidu(String t) {
+        if (t == null) return false;
+        String s = t.toLowerCase();
+        if (s.contains("百度网盘") || s.contains("百度云盘") || s.contains("百度云")
+                || s.contains("baidupan") || s.contains("baidu pan") || s.contains("百度盘")) {
+            return true;
+        }
+        return s.contains("百度") && (t.contains("看") || t.contains("放")
+                || t.contains("播") || t.contains("找"));
+    }
+
+    /** 剔掉「用夸克网盘」这类指源头的词，剩下的才是片名 */
+    String stripSourceWords(String t) {
+        if (t == null) return "";
+        String s = t;
+        // 长的在前：「夸克网盘」得先被吃掉，否则拆完剩一个孤零零的「网盘」
+        for (String p : new String[]{"百度网盘", "百度云盘", "百度云", "百度盘",
+                "夸克网盘", "夸克云盘", "夸克", "网盘", "云盘", "直链", "资源库"}) {
+            s = s.replace(p, " ");
+        }
+        s = s.replaceAll("\\s+", " ").trim();
+        // 全被剔光了（只说「用夸克网盘」）就交回原文，让上层问「想看什么」
+        return s.length() == 0 ? t : s;
     }
 
     /** 片名太长，念出来像报菜名 */
@@ -2802,7 +2897,8 @@ public class AssistantService extends Service {
                     + "格式：{\"intent\":\"...\",\"title\":\"...\"}\n"
                     + "intent 必须是以下之一：\n"
                     + "  drama   想看短剧/微短剧（一集几分钟、几十上百集那种）\n"
-                    + "  movie   想看长视频：电影、电视剧、综艺、动漫，以及 YouTube/油管上的视频（不是短剧）\n"
+                    + "  movie   想看长视频：电影、电视剧、综艺、动漫，以及 YouTube/油管上的视频、\n"
+                    + "          用夸克网盘/百度网盘找的片（不是短剧）\n"
                     + "  music   想听歌、放音乐\n"
                     + "  volume  调音量（大声点、小声点、静音、音量调到N）\n"
                     + "  control 播放控制（暂停、继续、上一集、下一集、跳到第N集、快进、快退、停止、退出）\n"
