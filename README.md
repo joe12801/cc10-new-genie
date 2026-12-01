@@ -211,12 +211,40 @@ server/movie_service.py   端口 8897
 |---|---|
 | 「我想看电影流浪地球」 | 搜片 → 取第一条直链 → 全屏播放 |
 | 「我想看让子弹飞」 | 同上（不含「电影」二字也认） |
+| 「我要流浪地球」 | 同上（连「看」都没有也认，见下一节） |
 | 「暂停 / 继续 / 停止」 | 控制当前电影 |
 
 - 源清单来自 `movie_sources.json` 的 `remote_list`（远程 JSON，自动缓存到 `movie_sources_cache.json`），`allow` 是白名单。
 - **出口地区很关键**：多数影视源封境外 IP（403 `The region has been denied`）。服务启动时探测出口，境外才启用白名单，国内放开全部源。
 - 播放优先用内置 `TvActivity`（能语音暂停）；若硬解失败（MT8167 吃不下 H.264 High@5.1 这类参数），自动转交 nPlayer 软解。
-- **视频期间要放开 `STREAM_MUSIC`**：这条流平时被压成 0 封精灵，nPlayer 只认它，不放开就是「有画面没声音」。见下方音频绑定说明。
+- **视频期间要放开 `STREAM_MUSIC`**：这条流平时被压成 0 封精灵，nPlayer 只认它，不放开就是「有画面没声音」。
+  解锁窗口是「搜索/起播这 2 分钟 + 内置播放器处于电影模式期间」，关掉播放器立刻恢复静音；
+  交给 nPlayer 时才续 3 小时。以前是无条件放开 4 小时，片看完了精灵的声音全漏出来。
+
+## 官方影视技能抢播（说「我要流浪地球」弹出优酷）
+
+原厂云端会把「我要流浪地球」判定成点播，直接起 `com.youku.iot`：
+
+```
+START u0 {act=android.intent.action.VIEW
+          dat=ykiot://yingshi_detail?id=efcdfcb66fd346f9b2a9&from=com.alibaba.ailabs.genie.launcher
+          cmp=com.youku.iot/com.youku.tv.detailV2.YkiotDetailActivity}
+```
+
+它的音量被我们压成 0（听不见），但**画面照弹**，而且优酷没登录过就一直停在用户协议页。
+两层处理：
+
+1. **卸载（用户 0）** —— 从根上不弹：`scripts/block-youku.sh`（`cmd package uninstall --user 0 com.youku.iot`）。
+   APK 仍在 `/data/app`，随时可用 `scripts/restore-youku.sh` 装回来。
+2. **App 内拦截兜底** —— `startLogcatReader()` 额外盯 `ActivityManager:I` 的 `START u0` 行，命中
+   `com.youku.iot` / `com.ailabs.youku.iot` / `cn.cmvideo.car.play` / `com.qiyi.video` 就：
+   - `su -c am force-stop <pkg>` 立刻掐掉（即使包被卸了，AMS 也会先打这行 START，所以信号仍然可靠）
+   - 用**刚才那句话**（`lastQuery`）改走我们自己的片源重新搜 —— 官方 Intent 里只有一个内容 id，拿不到片名，
+     但它触发的前提就是「这句话被判定为点播」，所以复用原话即可
+   - 顺手 `handleAbort++` + `stopSpeak()`，把正在念的大模型闲聊掐掉，避免它拖住点播
+
+开关：`config.json` 的 `block_official_video`（默认 `true`）。
+
 
 ## 依赖与边界
 

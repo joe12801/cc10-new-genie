@@ -320,6 +320,9 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
      */
     void fallbackToNPlayer(final String url) {
         Log.i(TAG, "fallback to nplayer: " + url);
+        // 交棒给 nPlayer 后我们的界面就关了，静音逻辑会立刻把 MUSIC 压回 0，
+        // 表现为「nPlayer 里没声音」。续一个窗口给它。
+        AssistantService.musicUnlockUntil = System.currentTimeMillis() + 3 * 60 * 60 * 1000L;
         runOnUiThread(new Runnable() { public void run() {
             try {
                 Intent i = new Intent(Intent.ACTION_VIEW);

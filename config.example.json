@@ -6,5 +6,7 @@
   "tts_voice": "zh-CN-XiaoxiaoNeural",
   "music_url": "http://YOUR_MUSIC_HOST:2233",
   "music_token": "YOUR_MEOWMUSIC_DEVICE_TOKEN",
+  "movie_service": "http://YOUR_MOVIE_HOST:8897",
+  "block_official_video": "true",
   "system_prompt": "你是友好的中文语音助手，回答简洁口语化，适合朗读，尽量不超过100字，不要使用表情符号。"
 }

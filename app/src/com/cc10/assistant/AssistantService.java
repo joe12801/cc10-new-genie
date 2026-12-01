@@ -112,9 +112,22 @@ public class AssistantService extends Service {
      * 媒体流解锁截止时间。
      * 电影走 nPlayer 时用的是 STREAM_MUSIC，这条流平时被压成 0 封精灵，
      * 所以看片期间要临时放开，否则就是「有画面没声音」。
+     * 定成 static：TvActivity 把播放交棒给 nPlayer 后自己没有引用，
+     * 需要静态地把窗口续上。
      */
-    volatile long musicUnlockUntil = 0;
+    static     volatile long musicUnlockUntil = 0;
     volatile long lastUnlockLog = 0;
+    /** 解锁期间最后一次写音量的时间（读回来的值不可信，只能限频重写） */
+    volatile long lastUnlockApply = 0;
+    /** 最近一句话与时间：官方抢播优酷时用它「截胡」，改由我们自己的源播放 */
+    volatile String lastQuery = "";
+    volatile long lastQueryAt = 0;
+    /** 最近一次跑我们自己的点播流程的时间，用于避免官方抢播触发重复搜索 */
+    volatile long movieFlowAt = 0;
+    /** 抢播计数：抢播时自增，正在跑的那一轮对话发现变了就不再念大模型的答复 */
+    volatile int handleAbort = 0;
+    /** 官方影视应用的拦截去重时间戳 */
+    volatile long lastVideoBlockAt = 0;
     /** 音量范围 3~100：下限用 3，夜里想听个响用（10 在音箱上仍偏大） */
     static final int VOL_MIN = 3;
     static final int VOL_MAX = 100;
@@ -145,7 +158,17 @@ public class AssistantService extends Service {
     int videoVol() { return Math.max(alarmVol, 50); }
 
     void silenceStreams() {
-        boolean unlockMusic = System.currentTimeMillis() < musicUnlockUntil;
+        /*
+         * 解锁条件从「4 小时定时窗口」收紧到「真的在看片」：
+         * 之前每次点电影都无条件放开 4 小时，片看完 / 没搜到 / 直接退出后
+         * 精灵那组音频流仍然是正常音量，官方播报就全漏出来了。
+         * 现在只有两种情况解锁：
+         *   1) 点播流程刚启动的短暂窗口（搜索、起播这几秒）
+         *   2) 我们自己的全屏播放器正停在电影模式
+         * nPlayer 接管时会单独续一个窗口（见 TvActivity.fallbackToNPlayer）。
+         */
+        boolean unlockMusic = System.currentTimeMillis() < musicUnlockUntil
+                || TvActivity.isMoviePlaying();
         long now = System.currentTimeMillis();
         if (now - lastUnlockLog > 5000) {
             lastUnlockLog = now;
@@ -154,14 +177,22 @@ public class AssistantService extends Service {
         }
         if (unlockMusic) {
             /*
-             * 视频播放期间整体恢复正常音量（用户允许此时放开官方音量）。
-             * nPlayer 这类第三方播放器只认 STREAM_MUSIC，而这条流平时被压成 0 封精灵，
-             * 不解锁就是「画面出来了、就是没声音」。
+             * 视频播放期间整组恢复音量。
+             *
+             * 2026-12-01 实测：MT8167 把 STREAM_MUSIC 的扬声器音量挂在 TTS 那一组上 ——
+             * 只放开 MUSIC、把 TTS 留在 0 时，setStreamVolume(MUSIC, 50) 读回来仍然是 0
+             * （settings 里 volume_music_speaker 也一直是 0），nPlayer 照样没声音。
+             * 所以这里必须把 KEEP_UNMUTED 整组拉到 videoVol()，没得挑。
+             *
+             * 另外解锁期间 getStreamVolume() 读回来的值并不可信（读 0 写 50 会无限重写），
+             * 这里不比对、直接写，但降到每秒一次 —— 否则 120ms 的节奏会把 audio 日志刷爆，
+             * 连带把 logcat 里我们自己的日志挤掉。
              */
+            if (now - lastUnlockApply < 1000) return;
+            lastUnlockApply = now;
+            int v = videoVol();
             for (int s : KEEP_UNMUTED) {
-                try {
-                    if (am.getStreamVolume(s) != videoVol()) am.setStreamVolume(s, videoVol(), 0);
-                } catch (Exception ignored) {}
+                try { am.setStreamVolume(s, v, 0); } catch (Exception ignored) {}
             }
             return;
         }
@@ -427,17 +458,83 @@ public class AssistantService extends Service {
         }
     }
 
+    /** 官方影视技能会拉起的应用：优酷 TV、AliVideoPlayer、咪咕视频、爱奇艺 */
+    static final String[] VIDEO_PKGS = {
+            "com.youku.iot", "com.ailabs.youku.iot", "cn.cmvideo.car.play", "com.qiyi.video"
+    };
+
+    /**
+     * 官方影视技能的启动特征：
+     *   START u0 {act=android.intent.action.VIEW dat=ykiot://yingshi_detail?id=... cmp=com.youku.iot/...}
+     * 注意即使目标 Activity 已经被卸载，ActivityManager 也会先打一行 START —— 所以这行
+     * 是「官方想放片」最可靠的信号，比盯着窗口变化稳。
+     */
+    String officialVideoPkg(String line) {
+        if (line == null || !line.contains("START u0")) return null;
+        for (String p : VIDEO_PKGS) if (line.contains(p)) return p;
+        return null;
+    }
+
+    /**
+     * 掐掉官方的影视启动，并把这次点播接管过来。
+     *
+     * 官方只往 Intent 里塞了一个内容 id（ykiot://yingshi_detail?id=xxx），拿不到片名，
+     * 但它触发的前提是「用户刚才那句话被云端判定为点播」—— 所以我们复用 lastQuery，
+     * 换成自己的片源重新搜一遍。这样「我要流浪地球」这种不带「看」字的说法也能放出来。
+     */
+    void onOfficialVideoStart(final String line, final String pkg) {
+        long now = System.currentTimeMillis();
+        if (now - lastVideoBlockAt < 3000) return;
+        lastVideoBlockAt = now;
+        if (!"true".equals(cfg("block_official_video", "true"))) return;
+
+        Log.w(TAG, "official video start blocked: " + pkg);
+        final String q = lastQuery;
+        final boolean fresh = now - lastQueryAt < 20000;
+        final boolean notOurs = now - movieFlowAt > 30000;
+        // 先把正在念的那句掐掉：官方抢播往往紧跟在一次闲聊之后，
+        // 不打断的话大模型那段话会把点播流程堵在单线程队列里十几秒。
+        if (fresh && notOurs) {
+            handleAbort++;
+            stopSpeak();
+        }
+        exec.submit(new Runnable() { public void run() {
+            killPkg(pkg);
+        }});
+        if (fresh && notOurs && q.length() > 0) {
+            Log.i(TAG, "hijack official video -> own play: " + q);
+            // 单独开线程：handle() 可能还在等大模型/播报，别让搜索排在它后面
+            new Thread(new Runnable() { public void run() {
+                try { handleMovie(q); } catch (Exception e) { Log.e(TAG, "hijack", e); }
+            }}).start();
+        }
+    }
+
+    /** 以 root 杀掉指定应用（nPlayer 之外的播放器我们关不掉，只能 force-stop） */
+    void killPkg(String pkg) {
+        if (pkg == null || pkg.length() == 0) return;
+        try {
+            java.lang.Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "am force-stop " + pkg});
+            p.waitFor();
+        } catch (Exception e) { Log.w(TAG, "kill " + pkg + " failed: " + e.getMessage()); }
+    }
+
     void startLogcatReader() {
         Thread t = new Thread(new Runnable() { public void run() {
             // lastSession 提到外层：logcat 进程重启后不会重复处理同一 session
             String lastSession = "";
             while (true) {
                 try {
-                    java.lang.Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "logcat -v time NativeClientCallback:V VadStateMachine:V Websocket-gateway:V *:S"});
+                    // ActivityManager 只用来盯「官方把优酷/咪咕拉到前台」这件事
+                    java.lang.Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "logcat -v time NativeClientCallback:V VadStateMachine:V Websocket-gateway:V ActivityManager:I *:S"});
                     BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
                     String line;
                     String marker = "finish=1, asr=";
                     while ((line = r.readLine()) != null) {
+                        // 官方影视技能抢播：优酷/咪咕的启动 Intent 一出现就掐掉，
+                        // 并用刚才那句话改由我们自己的源播放（官方只给了片名 id，没法复用）
+                        String vpkg = officialVideoPkg(line);
+                        if (vpkg != null) onOfficialVideoStart(line, vpkg);
                         // 官方技能答复：三条路径从短到长，优先用最不易被 logcat 截断的
                         if (line.contains("asrToClient") && line.contains("{tts=")) {
                             // 形如 asrToClient = Bundle[{tts=文本, extra={...}}]
@@ -521,10 +618,13 @@ public class AssistantService extends Service {
 
     void handle(final String text) {
         exec.submit(new Runnable() { public void run() {
+          final int myH = handleAbort;
           try {
             try {
                 reloadConfigIfChanged();
                 Log.i(TAG, "query: " + text);
+                lastQuery = text;
+                lastQueryAt = System.currentTimeMillis();
                 if (sleeping()) {
                     // 告别后的静默期：听见了也不接，一个字都不回。
                     // 留一个语音出口，免得静默期想用它却叫不动。
@@ -577,6 +677,9 @@ public class AssistantService extends Service {
                     awaitingOfficial = false;
                 }
                 String reply = askLLM(text);
+                // 大模型这趟可能跑了一两秒，期间若官方抢播已经被我们接管，
+                // 这句闲聊就不该再念出来（会盖住/拖慢点播）
+                if (myH != handleAbort) { Log.i(TAG, "reply superseded by movie hijack, skip"); return; }
                 Log.i(TAG, "reply: " + reply);
                 speak(reply);
                 if (wasPlaying) music.resume();
@@ -628,9 +731,27 @@ public class AssistantService extends Service {
         // 「我想看流浪地球」这类说法不含「电影」二字，但显然是在点片。
         // 电视、电视频道已在 isTv 里先一步拦掉，这里不会误伤。
         if (t.contains("想看") || t.contains("要看")) return true;
+        // 「我要流浪地球」——连「看」都没有，但这就是在点片。
+        // 这是官方抢播优酷最常见的说法，必须接住，否则我们只会闲聊。
+        if (wantsTitle(t)) return true;
         // 「看部剧」「放个片」
         return (t.contains("看") || t.contains("播放") || t.contains("放"))
                 && (t.contains("部") || t.contains("片"));
+    }
+
+    /** 「我要X」「我想X」里的 X 像不像片名（排除明显不是片名的诉求） */
+    boolean wantsTitle(String t) {
+        String rest = null;
+        for (String p : new String[]{"我要看", "我想看", "我要", "我想", "想要", "来一部", "来部", "来个"}) {
+            if (t.startsWith(p)) { rest = t.substring(p.length()); break; }
+        }
+        if (rest == null) return false;
+        rest = rest.trim();
+        if (rest.length() < 2 || rest.length() > 20) return false;
+        String[] no = {"听", "歌", "音乐", "电视", "卫视", "电台", "广播", "新闻", "故事",
+                "笑话", "睡", "关灯", "开灯", "空调", "知道", "问", "为什么", "怎么", "什么"};
+        for (String k : no) if (rest.contains(k)) return false;
+        return true;
     }
 
     /**
@@ -640,10 +761,13 @@ public class AssistantService extends Service {
     String extractMovieName(String t) {
         String s = t == null ? "" : t.trim();
         String[] pre = {
-            "我想看个电影", "我想看电影", "我想看部电影", "我想看", "我要看",
+            "我想看个电影", "我想看电影", "我想看部电影", "我要看个电影", "我要看电影", "我要看部电影",
+            "我想看个", "我想看部", "我要看个", "我要看部",
+            "我想看", "我要看", "我想", "我要", "想要看", "想要",
             "帮我找一下", "帮我找", "帮我放", "帮我", "给我放", "给我",
             "播放电影", "播放影片", "播放", "放个电影", "放一下", "看一下",
-            "看个电影", "看部电影", "看个", "看部", "看"
+            "看个电影", "看部电影", "看个", "看部", "看",
+            "来一部", "来部", "来个", "来一个"
         };
         for (String p : pre) {
             if (s.startsWith(p)) { s = s.substring(p.length()); break; }
@@ -691,12 +815,14 @@ public class AssistantService extends Service {
     void handleMovie(String text) throws Exception {
         String kw = extractMovieName(text);
         if (kw.length() == 0) { speak("你想看什么电影？"); return; }
+        movieFlowAt = System.currentTimeMillis();
 
         // 搜索通常要几秒，先给个等待画面，否则用户会以为没反应
         try { TvActivity.openLoading(this, "正在查找：" + kw); } catch (Exception ignored) {}
 
-        // 看片期间放开媒体流，否则 nPlayer 有画面没声音（它的音量被我们压成 0）
-        musicUnlockUntil = System.currentTimeMillis() + 4 * 60 * 60 * 1000L;
+        // 只放开两分钟：够搜索 + 起播。之后由 TvActivity 的电影模式维持解锁，
+        // 关掉播放器就立刻恢复静音（以前是 4 小时，片看完了官方声音全漏出来）。
+        musicUnlockUntil = System.currentTimeMillis() + 2 * 60 * 1000L;
         silenceStreams();
 
         if (music.isActive()) music.stop();
@@ -707,13 +833,16 @@ public class AssistantService extends Service {
         // 精简后搜不到，用原话去掉长前缀再试一次（片名本身以「看」开头的情况）
         if (items.isEmpty()) {
             String raw = text.replace("电影", "").replace("影片", "")
-                    .replace("我想看", "").replace("播放", "").trim();
+                    .replace("我想看", "").replace("我要看", "").replace("我要", "").replace("我想", "")
+                    .replace("播放", "").trim();
             if (raw.length() > 0 && !raw.equals(kw)) items = client.search(raw);
         }
         if (items.isEmpty()) {
             Log.i(TAG, "movie not found: " + kw);
+            musicUnlockUntil = 0;
             say("没找到" + kw + "，换个说法试试。");
             TvActivity.closeMovie();
+            if (TvActivity.instance == null) silenceStreams();
             return;
         }
 
@@ -1159,6 +1288,7 @@ public class AssistantService extends Service {
     }
 
     synchronized void play(File f) throws Exception {
+        final int myId = ++speakSeq;
         if (mp != null) { try { mp.release(); } catch (Exception ignored) {} mp = null; }
         final CountDownLatch latch = new CountDownLatch(1);
         mp = new MediaPlayer();
@@ -1175,9 +1305,31 @@ public class AssistantService extends Service {
         try { dur = mp.getDuration(); } catch (Exception ignored) {}
         long waitSec = dur > 0 ? dur / 1000 + 15 : 60;
         mp.start();
-        latch.await(waitSec, TimeUnit.SECONDS);
+        // 分段等待而不是一口气等到播完：中途来了「官方抢播」之类的指令要能立刻打断，
+        // 否则这句闲聊会把点播流程堵在队列里十几秒。
+        long end = System.currentTimeMillis() + waitSec * 1000L;
+        while (System.currentTimeMillis() < end) {
+            try {
+                if (latch.await(100, TimeUnit.MILLISECONDS)) break;
+            } catch (InterruptedException ignored) {}
+            if (speakAbort >= myId) break;
+        }
         try { mp.release(); } catch (Exception ignored) {}
         mp = null;
+    }
+
+    /** 正在播的 TTS 序号；stopSpeak() 用它把当前这句掐掉 */
+    volatile int speakSeq = 0;
+    volatile int speakAbort = 0;
+
+    /** 立刻停止当前播报（点播接管 / 紧急打断时用） */
+    void stopSpeak() {
+        speakAbort = speakSeq;
+        MediaPlayer m = mp;
+        if (m != null) {
+            try { m.release(); } catch (Exception ignored) {}
+            mp = null;
+        }
     }
 
     String readAll(InputStream is) throws IOException {
