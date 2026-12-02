@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 import urllib.parse
@@ -45,6 +46,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import baidu_app
 import baidu_source
 import drama_service
 import hls_proxy
@@ -53,6 +55,56 @@ import quark_source
 
 PORT = 8897
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# 同一时间只让一个请求操作电视。
+#
+# ThreadingHTTPServer 是「一个请求一个线程」，客户端超时断开之后线程**不会停**：
+# 它照样 force-stop、照样点击。几个超时的 /bdapp/play 叠在一起，就是好几个线程
+# 同时抢同一台设备的焦点，互相把对方正在导航的界面关掉，最后连一个窗口都没有
+# （mCurrentFocus=null），表现成「百度网盘卡住、点不动」。
+# 2026-12-03 就是被我自己连发的几个请求搞成这样的，从此加锁。
+_PLAY_LOCK = threading.Lock()
+_PLAY_SINCE = [0.0]
+_PLAY_DEAD_AFTER = 300.0        # 持锁超过这个时长基本可以判定为僵死
+
+
+def play_acquire():
+    """拿播放锁。拿不到就说明有别的请求正在操作电视。"""
+    if _PLAY_LOCK.acquire(blocking=False):
+        _PLAY_SINCE[0] = time.time()
+        return True
+    # 僵死收回：adb 卡在半路时线程不会退出，锁就永远不还，只能强行收
+    if _PLAY_SINCE[0] and time.time() - _PLAY_SINCE[0] > _PLAY_DEAD_AFTER:
+        try:
+            _PLAY_LOCK.release()
+        except Exception:
+            pass
+        if _PLAY_LOCK.acquire(blocking=False):
+            _PLAY_SINCE[0] = time.time()
+            return True
+    return False
+
+
+def play_release():
+    try:
+        _PLAY_LOCK.release()
+    except Exception:
+        pass
+
+
+def _app_name_key(s):
+    """
+    网盘 TV App「按文件名排序」的排序键（实测 2026-12-03）：
+    数字/符号开头 < 中文 < 英文字母。中文之间按拼音，这里用码点近似 ——
+    同一部剧的文件前缀相同，比较的只是「第NN集」的数字，和排序方式无关。
+    """
+    c = ord(s[0]) if s else 0
+    if c >= 0x2E80:
+        return (1, s)
+    if (0x41 <= c <= 0x5A) or (0x61 <= c <= 0x7A):
+        return (2, s)
+    return (0, s)
+
 CONF_PATH = os.path.join(HERE, "movie_sources.json")
 CACHE_PATH = os.path.join(HERE, "movie_sources_cache.json")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -954,6 +1006,102 @@ class H(BaseHTTPRequestHandler):
                 self._json(quark_app.key(code))
                 return
 
+            # 退出：这台机器滑不走（左侧是电容触键），只能靠指令
+            if u.path == "/bdapp/exit":
+                self._json(baidu_app.exit_app(home=("home" in q)))
+                return
+
+            # 音量：Android 的 setStreamVolume 在这台机器上是死的（返回成功但
+            # 索引永远是 0），真正管事的是混音器上的功放增益 0..7。见 baidu_app.volume
+            if u.path == "/bdapp/vol":
+                try:
+                    if "set" in q:
+                        r = baidu_app.volume(int((q.get("set") or ["0"])[0]))
+                    elif "up" in q:
+                        r = baidu_app.vol_step(1)
+                    elif "down" in q:
+                        r = baidu_app.vol_step(-1)
+                    else:
+                        r = baidu_app.volume()
+                except Exception as e:
+                    self._json({"ok": False, "msg": str(e)}, 500)
+                    return
+                self._json(r)
+                return
+
+            # 清理过期日期目录。默认只预览（dry=1），带 go=1 才真删；days= 可临时改保留天数
+            if u.path == "/bdapp/clean":
+                try:
+                    days = (q.get("days") or [None])[0]
+                    self._json(baidu_source.cleanup_old(
+                        days, dry=("go" not in q)))
+                except Exception as e:
+                    self._json({"ok": False, "msg": str(e)}, 500)
+                return
+
+            # 百度网盘 App 自己播：服务端只做「搜片 → 转存到 /年/月/日 → adb 点开」。
+            # 这个号是 SVIP，App 里是满速原画；/bd.mp4 那条代理受非会员限速，
+            # 0.14MB/s 对 1.5GB 一集根本放不动，只剩兜底价值。
+            if u.path == "/bdapp/play":
+                if not wd:
+                    self._json({"ok": False, "msg": "缺少 wd"}, 400)
+                    return
+                if not play_acquire():
+                    self._json({"ok": False, "busy": True,
+                                "msg": "上一次播放还在操作电视，等它结束再试"}, 409)
+                    return
+                try:
+                    try:
+                        ep = int((q.get("ep") or ["0"])[0] or 0)
+                    except Exception:
+                        ep = 0
+                    # 电影还是电视剧：助手端大模型判断（1/0）；没传就按分享里的文件猜
+                    sq = (q.get("series") or [""])[0]
+                    series = True if sq == "1" else (False if sq == "0" else None)
+                    host = "http://" + (self.headers.get("Host") or ("127.0.0.1:%d" % PORT))
+                    try:
+                        items = baidu_source.search(wd, ep=ep, host=host, limit=1, max_probe=3,
+                                                    series=series, lean=True)
+                    except Exception as e:
+                        self._json({"ok": False, "stage": "search",
+                                    "msg": "%s: %s" % (type(e).__name__, e)}, 502)
+                        return
+                    if not items:
+                        self._json({"ok": False, "stage": "search", "msg": "网盘里没有"}, 404)
+                        return
+                    it = items[0]
+                    e0 = it["episodes"][0]
+                    # 目标文件在目录里按名称排序的位置：App 列表切成按名称排序后，
+                    # 直接翻到那一屏再找（84 集的目录不用一屏屏滑）。算不出来就从头找。
+                    # 排序规则得跟 App 一致：实测（2026-12-03 截图）是「数字开头 < 中文 < 英文字母」，
+                    # Python 默认把英文排在中文前面，按它算会直接翻到列表底（E85…E95）。
+                    dirp = e0.get("dir") or ""
+                    fn = (e0.get("path") or "").rsplit("/", 1)[-1]
+                    pos, first = None, ""
+                    try:
+                        names = sorted(((x.get("server_filename") or "")
+                                        for x in baidu_source._list(dirp) if not x.get("isdir")),
+                                       key=_app_name_key)
+                        if fn in names:
+                            pos = names.index(fn)
+                        if names:
+                            first = names[0]
+                    except Exception:
+                        pos, first = None, ""
+                    # quick：换集时网盘 App 本来就停在目标目录，让 play 先试
+                    # 「按返回回列表直接点」的快速通道，不行再重启 App 走完整流程。
+                    # 助手端换集时也不弹等待画面（那个全屏 Activity 会把网盘盖住）。
+                    quick = (q.get("quick") or ["1"])[0] != "0"
+                    r = baidu_app.play(dirp, e0.get("path") or "", pos=pos,
+                                       quick=quick, first=first)
+                    r.update({"name": it.get("name") or wd, "ep": e0.get("name") or "",
+                              "no": e0.get("no") or 0,       # 真实集号，助手端换集用
+                              "file": e0.get("path") or ""})
+                    self._json(r)
+                    return
+                finally:
+                    play_release()
+
             # ---------- 百度片源 ----------
             # 百度给的是整片 mp4（不是 HLS），nPlayer 按 Range 边下边播，能拖。
             # 代价是这个号被限速到 0.17MB/s，快进要等 —— 所以只在用户明确说
@@ -963,12 +1111,18 @@ class H(BaseHTTPRequestHandler):
                     self._json({"ok": False, "msg": "缺少 wd"}, 400)
                     return
                 host = "http://" + (self.headers.get("Host") or ("127.0.0.1:%d" % PORT))
+                # ep：剧集要第几集。不传就是 0（从第 1 集开始），否则「三国演义」
+                # 会按体积随机落到中间某一集。
                 try:
-                    items = baidu_source.search(wd, host=host, limit=1, max_probe=4)
+                    ep = int((q.get("ep") or ["0"])[0] or 0)
+                except Exception:
+                    ep = 0
+                try:
+                    items = baidu_source.search(wd, host=host, limit=1, max_probe=4, ep=ep)
                 except Exception as e:
                     self._json({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}, 502)
                     return
-                self._json({"ok": True, "wd": wd, "count": len(items), "items": items})
+                self._json({"ok": True, "wd": wd, "ep": ep, "count": len(items), "items": items})
                 return
 
             if u.path == "/bd.mp4":
@@ -976,18 +1130,31 @@ class H(BaseHTTPRequestHandler):
                 if not fid:
                     self._json({"ok": False, "msg": "缺少 fid"}, 400)
                     return
-                rng = self.headers.get("Range") or ""
+                # 百度只认**闭区间**：bytes=0-1023 正常，bytes=0- 直接 403，整片请求
+                # 也是 403。播放器起播偏偏常发「bytes=0-」这种开区间，照原样转给百度
+                # 就是黑屏（实测 nPlayer/内置播放器都这样）。
+                # 所以这里把请求收成一段一段：每段 4MB（8MB 以上百度也 403），
+                # 播放器拿到 206 + Content-Range 会自己接着要下一段。
+                CHUNK = 4 * 1024 * 1024
+                rng = (self.headers.get("Range") or "").strip()
+                m = re.match(r"bytes=(\d+)-(\d*)", rng)
+                if m:
+                    start = int(m.group(1))
+                    stop = min(int(m.group(2)), start + CHUNK - 1) if m.group(2) \
+                        else start + CHUNK - 1
+                else:
+                    start, stop = 0, CHUNK - 1
                 try:
-                    resp = baidu_source.open_stream(fid, rng=rng)
+                    resp = baidu_source.open_stream(fid, rng="bytes=%d-%d" % (start, stop))
                 except Exception as e:
                     print("[baidu] 取流失败 %s: %s" % (fid, e))
                     self.send_response(502)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                # 整片流式转发：6GB 的 4K 一次性读进内存会直接把服务打死
+                # 流式转发：6GB 的 4K 一次性读进内存会直接把服务打死
                 try:
-                    self.send_response(206 if resp.status == 206 else 200)
+                    self.send_response(206 if resp.status == 206 else resp.status)
                     self.send_header("Content-Type", resp.headers.get("Content-Type") or "video/mp4")
                     for k in ("Content-Length", "Content-Range"):
                         v = resp.headers.get(k)
@@ -1216,12 +1383,52 @@ class H(BaseHTTPRequestHandler):
                 pass
 
 
+def _clean_job():
+    """
+    定期清掉过期的 /年/月/日 目录（保留天数见 baidu_source.KEEP_DAYS，默认 7 天）。
+
+    只碰网盘接口，不碰设备。启动后先等 60 秒再跑第一次（别和刚开机的第一次
+    点播抢网络），之后每 6 小时看一眼 —— 没有过期目录时只花三四次列目录请求。
+    BDAPP_KEEP_DAYS=0 时整个关掉。
+    """
+    if baidu_source.KEEP_DAYS <= 0:
+        return
+    time.sleep(60)
+    while True:
+        try:
+            baidu_source.cleanup_old()
+        except Exception as e:
+            print("[baidu] 清理失败（下轮再试）: %s" % e)
+        time.sleep(6 * 3600)
+
+
 def main():
+    # pythonw 下 sys.stdout 是 None：下面第一句 print 直接抛 AttributeError，
+    # 进程秒退、端口也没人听，报错还看不见（只能看到「服务没响应」）。
+    # 日志落到 server/movie_service.log，用 pythonw 常驻才靠得住。
+    if sys.stdout is None or sys.stderr is None:
+        try:
+            _log = open(os.path.join(HERE, "movie_service.log"), "a",
+                        encoding="utf-8", buffering=1)
+            if sys.stdout is None:
+                sys.stdout = _log
+            if sys.stderr is None:
+                sys.stderr = _log
+        except Exception:
+            pass
+    # 服务跑在 systemd 下时 stdout 是文件，Python 按块缓冲：[baidu] 那些排查用的
+    # 日志要凑满一块才刷出去，看 svc.log 永远滞后。改成按行刷新。
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(line_buffering=True)
+        except Exception:
+            pass
     conf = load_conf()
     n = len(conf.get("sources") or [])
     print("movie service on :%d, sources=%d, demo=%s" % (PORT, n, conf.get("demo")))
     if n == 0:
         print("提示：%s 里 sources 为空，当前只返回测试片" % CONF_PATH)
+    threading.Thread(target=_clean_job, daemon=True, name="bd-clean").start()
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 
 

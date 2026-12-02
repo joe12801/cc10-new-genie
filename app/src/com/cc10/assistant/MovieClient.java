@@ -65,7 +65,16 @@ public class MovieClient {
      * 0.17MB/s，得先说一声），所以给足 180 秒。
      */
     public List<Item> searchBaidu(String wd) {
-        return query("/bd/search?wd=", wd, 180000);
+        return searchBaidu(wd, 0);
+    }
+
+    /**
+     * ep：剧集要第几集。0 交给服务端「从第 1 集开始」——
+     * 「百度网盘的三国演义」不指定集数时会随机落到中间某一集（实测 E20）。
+     */
+    public List<Item> searchBaidu(String wd, int ep) {
+        if (ep <= 0) return query("/bd/search?wd=", wd, 180000);
+        return query("/bd/search?ep=" + ep + "&wd=", wd, 180000);
     }
 
     /** YouTube 片源的一条结果 */

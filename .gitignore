@@ -35,3 +35,9 @@ yt_key.txt
 yt_ready.json
 bd_saved.json
 hls_cache/
+
+# 运行态 / 调试产物（日志、音量状态、uiautomator dump）
+*.log
+server/vol_state.json
+b_dump.xml
+server/b2.xml

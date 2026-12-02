@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <!-- 查前台 App 用，替代不可靠的 su dumpsys；需 appops 授权一次 -->
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"/>
     <application android:label="CC10助手" android:allowBackup="true" android:debuggable="true">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>

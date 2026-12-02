@@ -85,7 +85,111 @@ public class AssistantService extends Service {
         wakeSoundId = wakePool.load(getFilesDir() + "/wake.wav", 1);
         startLogcatReader();
         startMuteLoop();
-        startVolumeKeys();
+        startHomeGuard();
+        /*
+         * 不再启动音量键监听。
+         *
+         * 它靠 `su -c cat /dev/input/event0` 读取 pmic 按键，可 App 进程里的
+         * su 基本不通（实测 27~121ms 就 EOF 退出），于是每 5 秒重启一次
+         * Magisk su —— 每次是一个 app_process，实测单个 127% CPU。两个设备
+         * 两个线程，开机几分钟就能把 4 核 MT8167 压到 loadavg 4+，连
+         * adb shell 都进不去，用户看到的就是「网盘卡死」。
+         * 白名单修好之后系统音量本身就是通的，音量键交给系统即可。
+         */
+        // startVolumeKeys();
+    }
+
+    // ---------------------------------------------------------------- 桌面守卫
+    //
+    // 这台天猫精灵 CC10 的固件把 HOME 键、开机首屏都写死成精灵桌面
+    // （com.alibaba.ailabs.genie.children/...AdultHomeActivity），系统设置里的
+    // 「默认桌面」对它无效，`pm disable` 也被砍掉了。所以用守卫的方式：
+    // 精灵桌面一起动，我们立刻把当贝桌面拉到前台。关掉：config.json 里 home_guard=0。
+
+    static final String HOME_PKG = "com.dangbei1.tvlauncher";
+    static final String HOME_ACT = "com.dangbei.launcher.ui.main.MainActivity";
+    static final String GENIE_HOME_PKG = "com.alibaba.ailabs.genie.children";
+    volatile long lastHomeGuard = 0;
+
+    void startHomeGuard() {
+        // 开机时精灵桌面先于我们起来，logcat 里那条 START 多半赶不上，
+        // 所以开机后头 40 秒内再查几次前台：还停在精灵桌面就拉回来。
+        Thread t = new Thread(new Runnable() { public void run() {
+            int[] waits = {6000, 8000, 10000, 16000};
+            for (int w : waits) {
+                try { Thread.sleep(w); } catch (Exception ignored) { return; }
+                if (!"1".equals(cfg("home_guard", "1"))) return;
+                fgAt = 0;                       // 绕过缓存，拿最新前台
+                if (foregroundPkg().startsWith(GENIE_HOME_PKG)) bringDangbeiHome(true);
+            }
+        }});
+        t.setDaemon(true);
+        t.start();
+    }
+
+    void bringDangbeiHome() { bringDangbeiHome(false); }
+
+    void bringDangbeiHome(boolean force) {
+        if (!"1".equals(cfg("home_guard", "1"))) return;
+        long now = System.currentTimeMillis();
+        // 精灵桌面自己会连着 start 好几次（onNewIntent 也算），3 秒内只处理一次
+        if (!force && now - lastHomeGuard < 3000) return;
+        lastHomeGuard = now;
+        // 精灵框架会连着启动它的桌面两次，而且冷启动要 1~2 秒才画出来，会盖过我们
+        // 第一次拉起：1.2 秒后再压一次（当贝已在前台时是空操作）
+        new Thread(new Runnable() { public void run() {
+            launchHome();
+            try { Thread.sleep(1200); } catch (Exception ignored) { return; }
+            launchHome();
+        }}).start();
+    }
+
+    void launchHome() {
+        /*
+         * 普通 App 发起的启动，在按 HOME 后的 5 秒内会被固件压住不处理（防桌面劫持），
+         * 等 5 秒窗口过了才执行 —— 用户就盯着精灵桌面 5 秒。
+         * root / shell 身份发起的 `am start` 不受这个限制，实测 0.3 秒就切过来，
+         * 所以走 su；su 不可用时退回 startActivity（至少 5 秒后也能回来）。
+         */
+        try {
+            java.lang.Process p = Runtime.getRuntime().exec(new String[]{"su", "-c",
+                    "am start -n " + HOME_PKG + "/" + HOME_ACT});
+            // 吞掉输出，免得管道满了把 am 卡住；顺便把返回码记下来
+            java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+            java.io.InputStream in = p.getInputStream();
+            byte[] b = new byte[512];
+            long deadline = System.currentTimeMillis() + 3000;
+            int n;
+            while (System.currentTimeMillis() < deadline && (n = in.read(b)) > 0) buf.write(b, 0, n);
+            int rc = -1;
+            while (System.currentTimeMillis() < deadline) {
+                try { rc = p.exitValue(); break; } catch (IllegalThreadStateException running) {}
+                try { Thread.sleep(50); } catch (Exception ignored) {}
+            }
+            String out = new String(buf.toByteArray()).trim();
+            if (rc == 0) {
+                Log.i(TAG, "home guard -> dangbei (su)");
+                return;
+            }
+            try {
+                java.io.InputStream er = p.getErrorStream();
+                while ((n = er.read(b)) > 0) buf.write(b, 0, n);
+            } catch (Exception ignored) {}
+            Log.w(TAG, "home guard su rc=" + rc + " out=" + new String(buf.toByteArray()).trim());
+        } catch (Exception e) {
+            Log.w(TAG, "home guard su fail", e);
+        }
+        try {
+            // 只用显式组件 + NEW_TASK，不加 HOME 类别：带 HOME 类别的启动会被系统
+            // 路由进「桌面栈」（里面是精灵桌面的任务），等于替精灵桌面重新压栈。
+            Intent i = new Intent(Intent.ACTION_MAIN);
+            i.setClassName(HOME_PKG, HOME_ACT);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            Log.i(TAG, "home guard -> dangbei");
+        } catch (Exception e) {
+            Log.w(TAG, "home guard fail", e);
+        }
     }
 
     void playWake() {
@@ -99,7 +203,7 @@ public class AssistantService extends Service {
      *   只有 setStreamMute()/ADJUST_MUTE 才会把标记置 true。
      *
      * 所以这里直接落到 0 —— 精灵播报真正无声，且 AudioManager.isStreamMute() == false，
-     * 不会踩「设备禁止唤醒」。助手自己的回复走 STREAM_ALARM（音量 80），完全不受影响。
+     * 不会踩「设备禁止唤醒」。助手自己的回复走 STREAM_ALARM（音量默认 30），完全不受影响。
      */
     static int SILENT_VOL = 0;
 
@@ -107,8 +211,10 @@ public class AssistantService extends Service {
      * 我们自己那组音频（回复 TTS / 音乐 / 电视）统一走 STREAM_ALARM，音量独立于精灵那组。
      * 硬件音量键改的是 STREAM_MUSIC（后台播放时没有 Activity 抢占），而那条流被我们压成 0，
      * 所以实体键对我们是无效的 —— 音量只能靠语音调，这里把值持久化到 config.json 的 alarm_volume。
+     * 默认 30（用户 2026-12-03：以前 80 太响，和视频音量 19 一比明显吵）。
+     * 注意：这是「没有存过值」时的默认，config.json 里已有 alarm_volume 的以存值为准。
      */
-    static int alarmVol = 80;
+    static int alarmVol = 30;
     /**
      * 媒体流解锁截止时间。
      * 电影走 nPlayer 时用的是 STREAM_MUSIC，这条流平时被压成 0 封精灵，
@@ -128,6 +234,125 @@ public class AssistantService extends Service {
     static     volatile long quarkAppGrace = 0;
     /** 最近一次听到系统有音乐在响。暂停后还要能接住「继续」，所以留 5 分钟 */
     static     volatile long quarkAppSeen = 0;
+    /**
+     * 百度网盘正在放的那部：片名 + 真实集号（电影 = 0）+ 有效期。
+     * 「下一集 / 上一集」要靠它：网盘里每次只转存了当前这一集，换集必须让
+     * 服务端再转一集、再点开，和第一次点播是同一条流程。
+     */
+    static     volatile String bdAppTitle = "";
+    static     volatile int    bdAppNo = 0;
+    static     volatile long   bdAppUntil = 0;
+
+    /**
+     * 视频类 App 白名单：在这些 App 里看片，声音必须放开。
+     *
+     * 背景：这台机器上 Android 的音量对扬声器是**死的** —— setStreamVolume
+     * 返回成功，但 settings 里 volume_music_speaker 永远读回 0，按音量键也只会
+     * 把索引往下推。真正决定出声的是混音器上的功放增益：
+     *     Audio Amp Playback Volume   0..7   （0 = 没声音）
+     * 所以白名单里的 App：
+     *   1) 静音循环不再压 MUSIC/TTS（压着就是「有画面没声音」）
+     *   2) 音量键直接推功放档位（见 onVolumeKey）
+     * 其它场景照旧静音，精灵的播报不会漏出来。
+     */
+    static final String[] VOL_WHITELIST = {
+            "com.baidu.netdisk.tv",                  // 百度网盘 TV
+            "com.baidu.netdisk",
+            "com.qiyi.video.tv", "com.qiyi.video",   // 爱奇艺
+            "com.tcent.tmsvideo", "com.ktcp.video",  // 腾讯视频
+            "com.youku.tv", "com.tudou.tv",          // 优酷
+            "com.hunantv.imgo.tv",                   // 芒果 TV
+            "tv.danmaku.bili", "com.bilibili.tv",    // B 站
+            "com.mxtech.videoplayer.ad",             // MX Player
+            "org.xbmc.kodi",
+            "com.cc10.assistant",                    // 我们自己的播放器
+    };
+    static final String AMP_CTL = "Audio Amp Playback Volume";
+    static final int AMP_MAX = 7;
+    /** 功放当前档位；-1 = 还没从混音器读过 */
+    static volatile int ampVol = -1;
+    static volatile long fgAt = 0;
+    static volatile String fgPkg = "";
+
+    /** 前台包名。4 秒缓存：静音循环跑得很勤，每次都 dump 会把这颗 MT8167 拖慢 */
+    String foregroundPkg() {
+        long now = System.currentTimeMillis();
+        if (now - fgAt < 3000) return fgPkg;
+        fgAt = now;
+        /*
+         * 优先用 UsageStatsManager，不再靠 su 跑 dumpsys。
+         *
+         * 这台机器的 su 是 Magisk 25.2，从 App 进程调用**时灵时不灵**：实测
+         * 一次调用 27~121ms 就异常退出（EOFException），偶尔才成功。原来靠
+         * `su -c dumpsys activity` 取前台包名，su 一失败就返回空字符串，
+         * 白名单判断随之失效 —— 于是静音循环把 STREAM_MUSIC 死死压在 0，
+         * 表现就是「看片没声音，按音量键还自己跳回去」。
+         * UsageStats 只要 appops 里给一次 get_usage_stats 就行，不需要 root。
+         */
+        fgPkg = "";
+        try {
+            android.app.usage.UsageStatsManager usm =
+                    (android.app.usage.UsageStatsManager) getSystemService(Context.USAGE_STATS_SERVICE);
+            if (usm != null) {
+                java.util.List<android.app.usage.UsageStats> st =
+                        usm.queryUsageStats(android.app.usage.UsageStatsManager.INTERVAL_BEST,
+                                now - 300000, now);
+                long best = 0;
+                if (st != null) {
+                    for (android.app.usage.UsageStats s : st) {
+                        if (s.getLastTimeUsed() > best) {
+                            best = s.getLastTimeUsed();
+                            fgPkg = s.getPackageName();
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        // 兜底：usage 统计偶尔滞后，su 万一这次好使就补上
+        if (fgPkg.length() == 0) {
+            String out = sh("dumpsys activity activities | grep -m1 mResumedActivity");
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                    .compile("([A-Za-z0-9_.]+)/[A-Za-z0-9_.]+").matcher(out);
+            if (m.find()) fgPkg = m.group(1);
+        }
+        return fgPkg;
+    }
+
+    /** 当前是不是在白名单 App 里看片 */
+    boolean inVolumeWhitelist() {
+        /*
+         * 只在「真的有声音在放」的时候才去查前台包名。
+         *
+         * dumpsys activity 在这颗 MT8167 上单次就要 200ms 量级，静音循环 5 秒
+         * 跑一次、音量键每按一下也查一次，叠加起来用户明显感觉卡（2026-12-03
+         * 实测「好像很卡」）。没在播的时候根本不需要知道前台是谁。
+         */
+        if (!am.isMusicActive()) return false;
+        String p = foregroundPkg();
+        if (p == null || p.length() == 0) return false;
+        for (String w : VOL_WHITELIST) {
+            if (p.equals(w) || p.startsWith(w)) return true;
+        }
+        return false;
+    }
+
+    /** 读功放档位（0..7）。读不到就当 5，总比当 0 好 —— 0 是真静音。 */
+    int ampGet() {
+        if (ampVol >= 0) return ampVol;
+        String out = sh("tinymix | grep '" + AMP_CTL + "'");
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile(AMP_CTL + "\\s+(\\d+)").matcher(out);
+        ampVol = m.find() ? Integer.parseInt(m.group(1)) : 5;
+        return ampVol;
+    }
+
+    void ampSet(int v) {
+        v = Math.max(0, Math.min(AMP_MAX, v));
+        ampVol = v;
+        sh("tinymix '" + AMP_CTL + "' " + v + " " + v);
+        Log.i(TAG, "amp " + v + "/" + AMP_MAX);
+    }
     volatile long lastUnlockLog = 0;
     /** 解锁期间最后一次写音量的时间（读回来的值不可信，只能限频重写） */
     volatile long lastUnlockApply = 0;
@@ -175,8 +400,32 @@ public class AssistantService extends Service {
     /** 已经把这组流放开过（只在 锁→解锁 的那一次写音量，之后放手让用户调） */
     static volatile boolean soundUnlocked = false;
 
-    /** 视频期间用的音量：跟随用户设定，只留一个很低的保底，避免「有画面没声」 */
-    int videoVol() { return Math.max(alarmVol, 15); }
+    /**
+     * 视频期间的音量（0..100，系统音量条上显示的就是这个数）。
+     *
+     * 以前跟着 alarmVol（90）走：一播视频音量条就跳到 90，用户 2026-12-03：
+     * 「现在音量还是百分之百」，而官方音箱默认是 30。所以默认 30 和官方对齐；
+     * 播放中手动调过（播放器自己的音量 / 音量键 / 语音大小声）的值记到
+     * video_volume，下次点播沿用（见 rememberVideoVol）。功放档位由服务端固定 30%。
+     */
+    int videoVol() {
+        try { return Math.max(0, Math.min(100, Integer.parseInt(cfg("video_volume", "30")))); }
+        catch (Exception ignored) { return 30; }
+    }
+    /** 解锁时写进 MUSIC 的值；之后音量条只要不等于它就是用户改的 */
+    static volatile int videoVolWritten = -1;
+
+    /** 播放中音量条被改过：记下来，下次点播沿用 */
+    void rememberVideoVol() {
+        try {
+            int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            if (cur > 0 && videoVolWritten >= 0 && cur != videoVolWritten) {
+                videoVolWritten = cur;
+                saveCfg("video_volume", String.valueOf(cur));
+                Log.i(TAG, "video volume -> " + cur);
+            }
+        } catch (Exception ignored) {}
+    }
 
     void silenceStreams() {
         /*
@@ -194,14 +443,21 @@ public class AssistantService extends Service {
         if (active) quarkAppSeen = now;
         boolean inQuarkApp = now < quarkAppUntil && (now < quarkAppGrace || active);
         if (inQuarkApp) quarkAppGrace = now + 15000;   // 片头缓冲完就不用再看 grace
+        boolean inVideoApp = inVolumeWhitelist();
         boolean unlockMusic = now < musicUnlockUntil
-                || TvActivity.isMoviePlaying() || inQuarkApp;
+                || TvActivity.isMoviePlaying() || inQuarkApp || inVideoApp;
         if (now - lastUnlockLog > 5000) {
             lastUnlockLog = now;
             Log.w(TAG, "mute tick unlock=" + unlockMusic + " until=" + musicUnlockUntil
-                    + " now=" + now + " vol=" + alarmVol);
+                    + " now=" + now + " vol=" + alarmVol + " fg=" + fgPkg);
         }
         if (unlockMusic) {
+            /*
+             * 白名单 App 里看片：功放可能还停在 0（混音器状态重启就归零，
+             * 表现是「昨天有声音，今天又没了」）。这里兜底拉回一档，
+             * 但只在确实是 0 的时候动，不覆盖用户自己调好的音量。
+             */
+            if (inVideoApp && ampGet() == 0) ampSet(5);
             /*
              * 视频播放期间整组恢复音量。
              *
@@ -214,12 +470,13 @@ public class AssistantService extends Service {
              * 说「声音大一点」调好的值，一秒内又被这次的 videoVol() 盖回去 ——
              * 表现就是「看片时音量怎么都调不动」。
              */
-            if (soundUnlocked) return;
+            if (soundUnlocked) { rememberVideoVol(); return; }
             soundUnlocked = true;
             int v = videoVol();
             for (int s : KEEP_UNMUTED) {
                 try { am.setStreamVolume(s, v, 0); } catch (Exception ignored) {}
             }
+            videoVolWritten = v;
             return;
         }
         soundUnlocked = false;
@@ -270,18 +527,23 @@ public class AssistantService extends Service {
     static volatile long lastVolKeyAt = 0;
 
     void startVolumeKeys() {
-        watchInput("/dev/input/event0");
-        watchInput("/dev/input/event1");
+        // 两个设备一次 su 搞定：这台机器的 su 是 Magisk 实现的，每调用一次都要
+        // 起一个 app_process（实测单个 127% CPU、几十 MB 内存）。原来 event0、
+        // event1 各起一个线程各调一次 su，开销直接翻倍，开机自启时叠加起来能把
+        // 4 核 MT8167 压到 loadavg 4+，连 adb shell 都进不去。
+        watchInput();
     }
 
-    void watchInput(final String dev) {
+    void watchInput() {
         Thread t = new Thread(new Runnable() { public void run() {
-            final String tag = dev.substring(dev.lastIndexOf('/') + 1);
+            int fails = 0;
             while (true) {
+                long started = System.currentTimeMillis();
                 try {
                     // 绝对路径 + 显式 PATH：app 进程的环境跟 shell 不一样，偶发"找不到命令"
                     java.lang.Process p = Runtime.getRuntime().exec(new String[]{"su", "-c",
-                            "PATH=/system/bin:/system/xbin:/sbin exec /system/bin/cat " + dev});
+                            "PATH=/system/bin:/system/xbin:/sbin; "
+                            + "cat /dev/input/event0 & cat /dev/input/event1 & wait"});
                     java.io.DataInputStream in = new java.io.DataInputStream(p.getInputStream());
                     byte[] b = new byte[16];      // 32 位 Android：input_event 是 16 字节
                     while (true) {
@@ -304,10 +566,16 @@ public class AssistantService extends Service {
                         onVolumeKey(code == KEY_VOLUMEUP ? step : -step);
                     }
                 } catch (Exception e) {
-                    Log.w(TAG, "volkey " + tag + ": " + e.getMessage());
+                    Log.w(TAG, "volkey: " + e.getMessage());
                 }
-                // cat 挂了（进程被杀/权限收回）就等几秒再来
-                try { Thread.sleep(5000); } catch (Exception ignored) {}
+                // 退避：能撑过 30 秒说明 cat 是正常在读的，挂了就快速重来；
+                // 起来就死说明权限/设备有问题，5 秒一次只会把 su 反复拉起烧 CPU，
+                // 改成 60 秒一次并逐步拉长。
+                long lived = System.currentTimeMillis() - started;
+                fails = lived > 30000 ? 0 : fails + 1;
+                long wait = fails == 0 ? 3000 : Math.min(60000L * fails, 300000L);
+                if (fails > 0) Log.w(TAG, "volkey 存活 " + lived + "ms，退避 " + wait + "ms");
+                try { Thread.sleep(wait); } catch (Exception ignored) {}
             }
         }});
         t.setDaemon(true);
@@ -321,6 +589,18 @@ public class AssistantService extends Service {
     }
 
     void onVolumeKey(int delta) {
+        if (inVolumeWhitelist()) {
+            /*
+             * 白名单 App 里看片：直接推功放档位，一步一档（共 8 档）。
+             *
+             * 不能交给系统：这台机器 AudioService 的扬声器音量索引恒为 0，
+             * 按音量键只是「0 再加一档仍然 0」，用户看到的现象就是
+             * 「一调大，声音自己又关了」。真正管声音的是混音器上的功放。
+             */
+            ampSet(ampGet() + (delta > 0 ? 1 : -1));
+            volKeyGraceUntil = System.currentTimeMillis() + 900;
+            return;
+        }
         if (movieAudioActive()) return;   // 交给系统，那边 MUSIC 是通的
         int v = clampVol(alarmVol + delta);
         if (v != alarmVol) {
@@ -652,7 +932,10 @@ public class AssistantService extends Service {
             // sessionId 换了、文本一模一样，只看 sessionId 拦不住。
             String lastText = "";
             long lastTextAt = 0;
+            // logcat 刚起就挂时的重试间隔，指数退避，封顶 60 秒
+            long backoff = 1000;
             while (true) {
+                long startedAt = System.currentTimeMillis();
                 try {
                     // ActivityManager 只用来盯「官方把优酷/咪咕拉到前台」这件事
                     java.lang.Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "logcat -v time NativeClientCallback:V VadStateMachine:V Websocket-gateway:V SessionDispatch:V SessionManager:V ActivityManager:I *:S"});
@@ -664,6 +947,13 @@ public class AssistantService extends Service {
                         // 并用刚才那句话改由我们自己的源播放（官方只给了片名 id，没法复用）
                         String vpkg = officialVideoPkg(line);
                         if (vpkg != null) onOfficialVideoStart(line, vpkg);
+                        // 桌面守卫：精灵固件把 HOME 键和开机的桌面**写死**成自己的
+                        // AdultHomeActivity（系统「默认桌面」设置对它无效，pm disable 也被砍了）。
+                        // 它一起动就把当贝桌面拉回前台：按 HOME、开机、屏保结束都走这一条。
+                        if (line.contains("START u0") && line.contains("AdultHomeActivity")
+                                && line.contains("com.alibaba.ailabs.genie.children")) {
+                            bringDangbeiHome();
+                        }
                         // 新一代 genie（UI 换过一版）不再打 finish=1, asr= 了，识别
                         // 文本改从 SessionDispatch 出：
                         //   sessionId = 1967766, isFinished = 1, text = 我要看短剧万妖屠龙传
@@ -774,7 +1064,21 @@ public class AssistantService extends Service {
                     }
                     r.close(); p.destroy();
                 } catch (Exception e) { Log.e(TAG, "logcat", e); }
-                try { Thread.sleep(2000); } catch (Exception ignored) {}
+                /*
+                 * 退避重试。2026-12-03 的事故：Magisk 策略被误写成「拒绝」后，这里的
+                 * su 每 2 秒被拒一次，Magisk 每次拒绝都弹 toast、把管理器 App 连同
+                 * 它的 root 服务（每个 50~70MB 的完整安卓运行时）拉起来一个且不回收，
+                 * 半小时攒了 33 个，1GB 内存被吃光、整机 swap 抖动卡死。
+                 * 刚起不到 30 秒就断 = 环境有问题（多半是 su 没权限），退避到最多 60 秒；
+                 * 正常读满 30 秒以上才断 = 偶发，立刻重连。
+                 * 注意 Magisk 的 policies.policy 取值是 1=拒绝、2=允许，别再写反。
+                 */
+                if (System.currentTimeMillis() - startedAt < 30000) {
+                    backoff = Math.min(backoff * 2, 60000);
+                } else {
+                    backoff = 2000;
+                }
+                try { Thread.sleep(backoff); } catch (Exception ignored) {}
             }
         }});
         t.setDaemon(true);
@@ -812,7 +1116,10 @@ public class AssistantService extends Service {
                     return;
                 }
                 if (isVolumeControl(text)) { awaitingOfficial = false; doVolumeControl(text); return; }
+                // 「打开XX」：只有后面跟着认识的应用名才接，不会抢点播 / 闲聊
+                if (handleAppOpen(text)) { awaitingOfficial = false; return; }
                 if (quarkAppControl(text)) { awaitingOfficial = false; return; }
+                if (genericAppControl(text)) { awaitingOfficial = false; return; }
                 if (isMovieControl(text)) { awaitingOfficial = false; doMovieControl(text); return; }
                 if (isControl(text)) { awaitingOfficial = false; doControl(text); return; }
                 if (isTvControl(text)) { awaitingOfficial = false; doTvControl(text); return; }
@@ -845,6 +1152,15 @@ public class AssistantService extends Service {
                         return;
                     }
                     routeDone = true;   // 模型说不是点播，压住下面的关键词判断
+                }
+                // 但点名了片源就是在点片，模型判成 chat 也不作数：
+                // 它偶尔把「百度网盘的三国演义」当成在聊网盘，回一句「百度网盘可以
+                // 存东西」就完了。片源词是很硬的信号，优先级高于模型的 chat 判断。
+                if (routeDone && (isBaidu(text) || isQuark(text) || isYoutube(text))) {
+                    Log.i(TAG, "source named, force movie: " + text);
+                    awaitingOfficial = false;
+                    handleMovie(text);
+                    return;
                 }
                 // 短剧要排在电影前面：「我想看短剧万妖图录传」也含「看」，
                 // 落到 isMovie 里会拿去苹果CMS源搜，那边没有短剧。
@@ -1021,8 +1337,17 @@ public class AssistantService extends Service {
         if (episodeOf(t) > 0) return true;
         if (t.contains("快进") || t.contains("快退") || t.contains("前进") || t.contains("倒退")) return true;
         if (t.length() > 14) return false;
-        return t.contains("暂停") || t.contains("继续") || t.contains("停止") || t.contains("播放")
-                || t.contains("关掉") || t.contains("关闭") || t.contains("退出") || t.contains("别看了");
+        // 句子里点了片源（「播放百度网盘的三国演义」），那是换片，不是控制
+        if (isBaidu(t) || isQuark(t) || isYoutube(t)) return false;
+        if (t.contains("暂停") || t.contains("继续") || t.contains("停止")
+                || t.contains("关掉") || t.contains("关闭") || t.contains("退出") || t.contains("别看了")) return true;
+        // 剩下的情况里，光说「播放」「放吧」「接着放」是继续；「播放三国演义」是点播。
+        // 以前这里见「播放」二字就 return true，正在放片时说「播放XX」永远只会继续，
+        // 换不了片 —— 用户只能先说「退出」再说片名。
+        String rest = t.replaceAll("^(继续|接着|帮我|给我|请|麻烦|再)+", "")
+                .replaceAll("^(播放|放|看)", "").trim();
+        if (rest.length() == 0) return t.contains("播放") || t.contains("放") || t.contains("看");
+        return rest.matches("^(吧|啊|呀|呗|一下|一点|会儿|电视|视频|电影|片子|这个|那个)$");
     }
 
     void doMovieControl(String t) {
@@ -1081,10 +1406,21 @@ public class AssistantService extends Service {
         boolean wantBaidu = isBaidu(text);
         boolean wantQuark = !wantBaidu && isQuark(text);
         String clean = stripSourceWords(text);
+        // 集数单独抽出来（「三国演义第三集」）。留着它会拼进片名去搜，
+        // 「三国演义第三集」当关键词是搜不到东西的。
+        int wantEp = episodeOf(clean);
+        if (wantEp > 0) {
+            String t2 = clean.replaceAll("第\\s*([0-9]+|[零一二三四五六七八九十百两]+)\\s*[集话話期]", " ").trim();
+            if (t2.length() > 0) clean = t2;
+        }
         String kw = llmExtractTitle(clean);
         if (kw.length() == 0) kw = extractMovieName(clean);
         if (kw.length() == 0) { speak("你想看什么电影？"); return; }
         movieFlowAt = System.currentTimeMillis();
+        // 电影还是电视剧：说了「第N集」的肯定是剧集，否则问大模型（问不出来给 -1，
+        // 服务端退回按分享里的文件猜）。剧集会整套转存，换集才不用再等一次转存。
+        int isSeries = wantEp > 0 ? 1 : llmIsSeries(kw);
+        Log.i(TAG, "series=" + isSeries + " (" + kw + ")");
 
         // 明确说 YouTube/油管 才走这条：YouTube 上没有院线片，搜「沙丘2」只会
         // 拿到预告和影评，播了就是坑，所以不做默认兜底。
@@ -1092,6 +1428,28 @@ public class AssistantService extends Service {
         // 电视上装了夸克网盘 TV 版就让它自己播：1080p、带字幕、能拖，比我们
         // 代理非会员那路 480p 转码流稳。失败（没装/没登录/列表里找不到）再走 API。
         if (wantQuark && playQuarkApp(kw)) return;
+        // 百度网盘同理：电视上装了 App 就直接让 App 播。服务端负责「搜片 → 转存到
+        // /年/月/日 → adb 点开」，走的还是同一个号，所以转存过去立刻就能看见。
+        if (wantBaidu && playBaiduApp(kw, wantEp, isSeries)) return;
+        // 2026-12-03 起**电影默认走百度网盘 App**：采集站的 m3u8 在这台 1GB 内存的
+        // 机器上实在带不动（每片一次 TLS 握手、源站还经常 502），实测黑屏转圈，
+        // 用户决定放弃。想改回采集站在 config.json 里设 movie_default=cm。
+        boolean baiduDefault = !wantQuark && !wantBaidu
+                && "baidu_app".equals(cfg("movie_default", "baidu_app"))
+                && "1".equals(cfg("baidu_app", "1"));
+        if (baiduDefault) {
+            if (playBaiduApp(kw, wantEp, isSeries)) return;
+            // 网盘 App 这条链路没播出来（没搜到 / 电视正忙 / 服务没响应）：不退回 m3u8，
+            // 把原因说清楚，让用户决定换一部还是等会儿再说一次。
+            Log.i(TAG, "baidu_app default path failed: " + kw + " | " + bdappFail);
+            musicUnlockUntil = 0;
+            TvActivity.closeUi();
+            if (TvActivity.instance == null) silenceStreams();
+            say(bdappFail.length() > 0 ? bdappFail : ("百度网盘暂时播不了" + kw + "，稍后再试。"));
+            return;
+        }
+        // 点名百度网盘但 App 链路失败：说明原因后仍退到 /bd.mp4 代理那条（同一个号，限速）
+        if (wantBaidu && bdappFail.length() > 0) Log.i(TAG, "bdapp fallback to proxy: " + bdappFail);
 
         // 搜索通常要几秒，先给个等待画面，否则用户会以为没反应
         try { TvActivity.openLoading(this, "正在查找：" + kw); } catch (Exception ignored) {}
@@ -1105,29 +1463,25 @@ public class AssistantService extends Service {
         if (live != null) { try { live.stop(); } catch (Exception ignored) {} }
 
         MovieClient client = new MovieClient(movieService());
-        // 语音里点名「夸克 / 网盘 / 百度网盘」就直接走对应网盘；否则采集站优先
-        // （1080p、秒开）。也可以配 movie_quark_first=1 全局反过来 —— 网盘能放
-        // 采集站没有的片，代价是非会员限速，所以默认不跟正常片源抢时间。
-        boolean quarkFirst = wantQuark || "1".equals(cfg("movie_quark_first", "0"));
+        // 语音里点名了网盘，就**只**用那一家，全程不换源。
+        //
+        // 以前是「点名优先、搜不到偷偷换采集站」：用户说「百度网盘的三国演义」，
+        // 百度那边没搜到就静悄悄换成采集站播了 —— 播是播出来了，但他要的是网盘里
+        // 那一份，换了他看不出来，还以为网盘里真有。所以点名即锁定，没搜到就直说
+        // 没搜到，把选择权还给他（想去别的源，再说一句不带网盘的话）。
+        //
+        // 没点名时才走「采集站优先 → 夸克兜底」那套；movie_quark_first=1 可全局反过来。
+        boolean netDisk = wantBaidu || wantQuark;
+        boolean quarkFirst = wantQuark || (!netDisk && "1".equals(cfg("movie_quark_first", "0")));
         List<MovieClient.Item> items;
         if (wantBaidu) {
             try { TvActivity.openLoading(this, "正在百度网盘找：" + kw); } catch (Exception ignored) {}
-            items = client.searchBaidu(kw);
-            if (items.isEmpty()) {
-                // 百度分享失效快、限速狠，找不到就换片源，别空手回「没找到」
-                Log.i(TAG, "baidu miss, fall back to vod: " + kw);
-                try { TvActivity.openLoading(this, "百度网盘没有，换片源找：" + kw); } catch (Exception ignored) {}
-                items = client.search(kw);
-            }
+            items = client.searchBaidu(kw, wantEp);
+            if (items.isEmpty()) Log.i(TAG, "baidu miss (locked, no fallback): " + kw);
         } else if (quarkFirst) {
             if (wantQuark) { try { TvActivity.openLoading(this, "正在网盘找：" + kw); } catch (Exception ignored) {} }
             items = client.searchQuark(kw);
-            if (items.isEmpty()) {
-                // 点名了网盘但网盘没有，别直接回「没找到」——悄悄换片源，播出来才算数
-                Log.i(TAG, "quark miss, fall back to vod: " + kw);
-                if (wantQuark) { try { TvActivity.openLoading(this, "网盘里没有，换片源找：" + kw); } catch (Exception ignored) {} }
-                items = client.search(kw);
-            }
+            if (items.isEmpty()) Log.i(TAG, "quark miss (locked, no fallback): " + kw);
         } else {
             items = client.search(kw);
         }
@@ -1136,14 +1490,16 @@ public class AssistantService extends Service {
             String alt = extractMovieName(clean);
             if (alt.length() > 0 && !alt.equals(kw)) {
                 Log.i(TAG, "movie retry with rule title: " + alt);
-                items = wantBaidu ? client.searchBaidu(alt)
+                items = wantBaidu ? client.searchBaidu(alt, wantEp)
                         : (wantQuark ? client.searchQuark(alt) : client.search(alt));
-                if (items.isEmpty()) items = client.search(alt);
+                // 点名网盘时不能在这儿换源，否则前面那把锁形同虚设
+                if (items.isEmpty() && !netDisk) items = client.search(alt);
             }
         }
         // 采集站没有的片，最后走夸克网盘。慢一些（要转存），但覆盖的是采集站缺的那部分，
         // 代价是非会员只能 480p —— 所以放在最后，不跟正常片源抢时间。
-        if (items.isEmpty() && !quarkFirst) {
+        // 点名了百度就跳过：他要的是百度那份，不能拿夸克的顶替。
+        if (items.isEmpty() && !quarkFirst && !netDisk) {
             Log.i(TAG, "movie not in vod, try quark: " + kw);
             try { TvActivity.openLoading(this, "采集站没有，正在找网盘：" + kw); } catch (Exception ignored) {}
             items = client.searchQuark(kw);
@@ -1152,7 +1508,13 @@ public class AssistantService extends Service {
         if (items.isEmpty()) {
             Log.i(TAG, "movie not found: " + kw);
             musicUnlockUntil = 0;
-            say("没找到" + kw + "，换个说法试试。");
+            // 点名网盘时说清是「哪家没找到」：不然用户会以为全网都没有
+            String where = wantBaidu ? "百度网盘里" : (wantQuark ? "夸克网盘里" : "");
+            if (where.length() > 0) {
+                say(where + "没找到" + kw + "。要去别的地方找，再说一遍不带网盘名就行。");
+            } else {
+                say("没找到" + kw + "，换个说法试试。");
+            }
             TvActivity.closeMovie();
             if (TvActivity.instance == null) silenceStreams();
             return;
@@ -1214,11 +1576,17 @@ public class AssistantService extends Service {
         } else if (fromBaidu) {
             // 非会员限速是个硬事实，先报数字再播，用户拖进度条卡住时才知道不是坏了
             int kb = (int) Math.round(it.mbps * 1024);
-            if (it.mbps > 0 && it.mbps < 0.3) {
-                say("正在从百度网盘播放" + it.label() + "，这个号限速每秒" + kb
+            String ep = epLabel(it.epName);
+            if (it.mbps > 0 && it.mbps < 0.15) {
+                // 0.04MB/s 对 1.5GB 一集的剧是放不动的：比码率低一个数量级，
+                // 与其让他盯着转圈，不如先把话说死
+                say("正在从百度网盘播放" + it.label() + ep + "，这个号被限到每秒" + kb
+                        + "KB，比片子码率低，会一直卡。要顺畅得开会员，或者换夸克。");
+            } else if (it.mbps > 0 && it.mbps < 0.3) {
+                say("正在从百度网盘播放" + it.label() + ep + "，限速每秒" + kb
                         + "KB，是边下边放，快进要等一会儿。");
             } else {
-                say("正在从百度网盘播放" + it.label() + "。");
+                say("正在从百度网盘播放" + it.label() + ep + "。");
             }
         } else if (fromQuark) {
             say("正在从网盘播放" + it.label() + "。");
@@ -1238,6 +1606,135 @@ public class AssistantService extends Service {
         } else {
             TvActivity.openUrl(this, it.name, it.url);
         }
+    }
+
+    /**
+     * 让电视上的百度网盘 App 自己播。
+     *
+     * 服务端负责「搜片 → 转存到 /2026/12/02 这样的当天目录 → 用 adb 在 App 里
+     * 一层层点进去」，播放交给 App 自己：这个号是 SVIP，App 里是满速原画。
+     *
+     * 为什么不再用 /bd.mp4 那条代理：非会员只有 0.14MB/s，而一集 1.5GB、
+     * 码率 0.23MB/s —— 边下边放十几分钟必卡，只能当兜底。
+     */
+    /** 上一次 playBaiduApp 失败的原因（已经是对用户说的话），空表示没失败 */
+    String bdappFail = "";
+
+    boolean playBaiduApp(String kw, int ep) { return playBaiduApp(kw, ep, -1, false); }
+
+    boolean playBaiduApp(String kw, int ep, int series) { return playBaiduApp(kw, ep, series, false); }
+
+    /**
+     * @param series 1 剧集（服务端整套转存到同一目录，换集不用再转）0 电影（只转一个文件）
+     *              -1 没判断出来（服务端按分享里的文件自己猜）。见 llmIsSeries
+     * @param quick  换集用：不弹「正在找」的等待画面，并告诉服务端先走快速通道。
+     *              等待画面是一个全屏 Activity，会把网盘 App 盖住；服务端一看前台
+     *              不是网盘，就只能强停重启、从根目录一层层点回去（40 秒起）。
+     *              不弹它，网盘停在原地，服务端按一次返回回列表直接点下一集。
+     */
+    boolean playBaiduApp(String kw, int ep, int series, boolean quick) {
+        bdappFail = "";
+        if (!"1".equals(cfg("baidu_app", "1"))) { bdappFail = "百度网盘播放已关闭。"; return false; }
+        try {
+            if (!quick) {
+                try { TvActivity.openLoading(this, "正在百度网盘找：" + kw); } catch (Exception ignored) {}
+            }
+            musicUnlockUntil = System.currentTimeMillis() + 2 * 60 * 1000L;
+            silenceStreams();
+            if (music.isActive()) music.stop();
+            if (live != null) { try { live.stop(); } catch (Exception ignored) {} }
+
+            String url = movieService() + "/bdapp/play?wd=" + URLEncoder.encode(kw, "UTF-8")
+                    + "&ep=" + ep + (series >= 0 ? "&series=" + series : "")
+                    + (quick ? "&quick=1" : "");
+            String body = httpBody(url, 8192, 180000);
+            if (body == null) { bdappFail = "电影服务没响应，稍后再试。"; Log.i(TAG, "bdapp: 服务端没响应"); return false; }
+            JSONObject j = new JSONObject(body);
+            if (!j.optBoolean("ok")) {
+                String msg = j.optString("msg");
+                Log.i(TAG, "bdapp miss: " + msg + " | " + body);
+                boolean busy = j.optBoolean("busy") || msg.contains("忙") || msg.contains("等它结束");
+                if (busy) {
+                    bdappFail = "网盘正在忙，等它播完这一次再说。";
+                } else {
+                    // 找不到就停：关掉等待画面，并让服务端把网盘 App 整个退出，
+                    // 不让它留在前台（转圈时吃 88% CPU + 160MB 内存）
+                    if (msg.contains("没有") || msg.contains("没找到") || msg.contains("没搜到")) {
+                        bdappFail = "百度网盘里没找到" + kw + "。";
+                    } else {
+                        bdappFail = "百度网盘播放没成功：" + msg + "。";
+                    }
+                    TvActivity.closeUi();
+                    stopBaiduApp();
+                }
+                return false;
+            }
+            Log.i(TAG, "bdapp ok: " + j.optString("file"));
+            // 记下片名和真实集号，「下一集 / 上一集」要用。no 由服务端从文件名里抠
+            // （电影是 0）；老服务端不回 no 时自己从 ep 文本里再抠一次兜底
+            bdAppTitle = kw;
+            int no = j.optInt("no", 0);
+            if (no <= 0) {
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("第\\s*0*(\\d{1,3})\\s*[集话]").matcher(j.optString("ep"));
+                if (m.find()) no = Integer.parseInt(m.group(1));
+            }
+            bdAppNo = no;
+            bdAppUntil = System.currentTimeMillis() + 3 * 60 * 60 * 1000L;
+            // 网盘 App 已经盖到前面了，等待画面收掉，免得退出网盘后看到一张定格的「正在找」
+            TvActivity.closeUi();
+            // 复用夸克那套「App 自己在放」的窗口：控制词转成遥控器键，
+            // /qapp/key 其实就是 input keyevent，对哪个播放器都管用。
+            quarkAppUntil = System.currentTimeMillis() + 3 * 60 * 60 * 1000L;
+            quarkAppGrace = System.currentTimeMillis() + 60 * 1000L;
+            say("正在百度网盘播放" + shortTitle(j.optString("name"), kw) + "。");
+            return true;
+        } catch (Exception e) {
+            bdappFail = "百度网盘播放出了点问题，稍后再试。";
+            Log.w(TAG, "bdapp failed", e);
+            return false;
+        }
+    }
+
+    /** 让服务端把网盘 App 整个退出（force-stop）。找不到片时就走这里，不让它留在前台转圈。 */
+    void stopBaiduApp() {
+        quarkAppUntil = 0;
+        bdAppUntil = 0;
+        new Thread(new Runnable() { public void run() {
+            try { httpText(movieService() + "/bdapp/exit", 2048, 8000); }
+            catch (Exception e) { Log.w(TAG, "bdapp exit fail", e); }
+        }}).start();
+    }
+
+    /**
+     * 百度网盘换集（「下一集 / 上一集」）。
+     *
+     * 剧集是整套转存在同一个目录里的，换集不用再转存：服务端在网盘里找到
+     * 「剧名 第N集」直接点开。网盘 App 这时就停在那个目录（或正在播它里面的
+     * 文件），所以走快速通道 —— 这里不弹等待画面，服务端按一次返回回列表、
+     * 点下一集，二十秒左右；条件不满足它会自己退回重启 App 的完整流程。
+     * 集号用服务端回的真实集号加减：请求里的 ep=0 表示「第一集」，拿它加 1 还是
+     * 第一集。
+     */
+    boolean switchBaiduEpisode(boolean next) {
+        final int cur = bdAppNo;
+        final String title = bdAppTitle;
+        if (cur <= 0) { say("这部不是剧集，没有分集。"); return true; }
+        final int target = cur + (next ? 1 : -1);
+        if (target < 1) { say("已经是第一集了。"); return true; }
+        Log.i(TAG, "bdapp switch ep: " + title + " " + cur + " -> " + target);
+        say(next ? ("好，第" + target + "集。") : ("好，回到第" + target + "集。"));
+        // playBaiduApp 要等服务端找片 + 点开，别堵着语音分发线程
+        new Thread(new Runnable() { public void run() {
+            if (!playBaiduApp(title, target, 1, true)) {
+                Log.w(TAG, "bdapp switch failed: " + bdappFail);
+                musicUnlockUntil = 0;
+                TvActivity.closeUi();
+                if (TvActivity.instance == null) silenceStreams();
+                say(bdappFail.length() > 0 ? bdappFail : "换集没成功，稍后再试。");
+            }
+        }}).start();
+        return true;
     }
 
     /**
@@ -1284,11 +1781,94 @@ public class AssistantService extends Service {
      * 控制流程一个字都不会响应。所以这里单独接：满足「刚点过夸克 App」+
      * 「最近 5 分钟内确实有声音」才认，避免把「播放周杰伦」这种点播吞掉。
      */
+    /**
+     * 通用 App 控制（用户 2026-12-03：「退出、关闭、暂停这些指令最好通用大部分 App」）。
+     *
+     * 只要前台是个 App，退出类的话就把它整个关掉（第三方 App force-stop；设置这类
+     * 系统应用只按返回，不碰系统进程），暂停 / 继续 / 快进 / 快退发标准的媒体键
+     * （KEYCODE_MEDIA_PAUSE / PLAY / FAST_FORWARD / REWIND，绝大多数视频 App 都认）。
+     * 网盘和夸克有专用逻辑（quarkAppControl，先于这里执行），走到这里的都是别的 App。
+     *
+     * 不接的情况：前台是桌面 / 精灵自家界面 / 我们自己的界面，或者话里带着
+     * 音量、电视、蓝牙这类词（那是别的控制，不是在说当前 App）。
+     */
+    boolean genericAppControl(String t) {
+        if (t == null || t.length() > 10) return false;
+        boolean exitWord = t.contains("退出") || t.contains("关掉") || t.contains("关闭") || t.contains("不看了");
+        boolean pause = t.contains("暂停") || t.contains("暂时") || t.contains("停一下") || t.equals("停");
+        boolean resume = !pause && (t.contains("继续") || t.contains("接着") || t.contains("恢复"));
+        boolean ff = t.contains("快进") || t.contains("前进") || t.contains("下一段");
+        boolean rw = t.contains("快退") || t.contains("后退") || t.contains("上一段");
+        if (!(exitWord || pause || resume || ff || rw)) return false;
+        if (t.contains("音量") || t.contains("声音") || t.contains("电视") || t.contains("蓝牙")
+                || t.contains("网络") || t.contains("音乐")) return false;
+
+        String pkg = foregroundPkg();
+        if (pkg == null || pkg.length() == 0) return false;
+        if (pkg.equals(getPackageName()) || pkg.startsWith("com.dangbei1.tvlauncher")
+                || pkg.startsWith("com.alibaba.") || pkg.startsWith("com.android.systemui")
+                || pkg.startsWith("com.android.launcher") || pkg.startsWith("com.tvmedia.launcher")) return false;
+
+        String label = pkg;
+        // 只有 com.android.*（设置、文件管理等真系统界面）才按返回退出，不碰系统进程。
+        // 不能看 FLAG_SYSTEM：当贝市场这类预装 App 也带系统标志，但它就是普通 App，
+        // 按返回退不出去，得 force-stop。
+        boolean system = pkg.startsWith("com.android.");
+        try {
+            android.content.pm.ApplicationInfo ai = getPackageManager().getApplicationInfo(pkg, 0);
+            CharSequence l = getPackageManager().getApplicationLabel(ai);
+            if (l != null && l.length() > 0) label = l.toString();
+        } catch (Exception ignored) {}
+
+        if (exitWord) {
+            Log.i(TAG, "app exit by voice: " + pkg + (system ? " (back)" : " (force-stop)"));
+            if (system) {
+                sh("su -c input keyevent 4");
+            } else {
+                killPkg(pkg);
+            }
+            musicUnlockUntil = 0;
+            bdAppUntil = 0;
+            quarkAppUntil = 0;
+            say("已退出" + label + "。");
+            return true;
+        }
+
+        int code = pause ? 127 : resume ? 126 : ff ? 90 : 89;
+        String act = pause ? "暂停" : resume ? "继续" : ff ? "快进" : "快退";
+        // 媒体键用 su 发：普通 App 身份跑 input 会因没有 INJECT_EVENTS 失败
+        sh("su -c input keyevent " + code);
+        Log.i(TAG, "app key " + code + " (" + act + ") -> " + pkg);
+        say(act + "。");
+        return true;
+    }
+
     boolean quarkAppControl(String t) {
         if (t == null) return false;
         long now = System.currentTimeMillis();
-        if (now > quarkAppUntil || now - quarkAppSeen > 5 * 60 * 1000L) return false;
         if (t.length() > 10) return false;      // 长句是别的意图，别抢
+        boolean exitWord = t.contains("退出") || t.contains("关掉") || t.contains("关闭") || t.contains("不看了");
+        boolean nextEp = t.contains("下一集") || t.contains("下集") || t.contains("下一期");
+        boolean prevEp = !nextEp && (t.contains("上一集") || t.contains("上集") || t.contains("上一期"));
+        /*
+         * 百度网盘在前台时的退出要单独接（2026-12-03 用户：「没有按钮退出」）。
+         * 原来和夸克一样按两次返回：第一下退到列表页，第二下再上一层，App 还在
+         * 前台，而控制词窗口已经被关掉 —— 用户就困在列表页里了。
+         * 现在只要网盘 App 还在前台，退出类的话一律认（不看有没有声音、暂停多久、
+         * 是不是刚点过播 —— 服务重启后窗口变量会丢，但 App 还在前台），直接让
+         * 服务端 force-stop 整个 App。只在话里带退出词时才查前台包名（3 秒缓存），
+         * 平时不多花那次 UsageStats 查询。
+         */
+        boolean inBd = false;
+        if (exitWord || nextEp || prevEp) {
+            String fg = foregroundPkg();
+            inBd = fg != null && fg.startsWith("com.baidu.netdisk");
+        }
+        // 换集：网盘 App 在前台，或者刚用它点过播（比如按 HOME 退到桌面后说「下一集」）
+        if ((nextEp || prevEp) && (inBd || (bdAppTitle.length() > 0 && now < bdAppUntil))) {
+            return switchBaiduEpisode(nextEp);
+        }
+        if (!inBd && (now > quarkAppUntil || now - quarkAppSeen > 5 * 60 * 1000L)) return false;
 
         int code = -1;
         String act = "";
@@ -1298,7 +1878,14 @@ public class AssistantService extends Service {
             code = 23; act = "暂停";
         } else if (t.contains("继续") || t.contains("接着") || t.contains("恢复")) {
             code = 23; act = "继续";
-        } else if (t.contains("退出") || t.contains("关掉") || t.contains("关闭") || t.contains("不看了")) {
+        } else if (exitWord) {
+            if (inBd) {
+                Log.i(TAG, "bdapp exit by voice: " + t);
+                stopBaiduApp();
+                musicUnlockUntil = 0;
+                say("已退出百度网盘。");
+                return true;
+            }
             code = 4; act = "退出";
         } else if (t.contains("快进") || t.contains("前进") || t.contains("下一段")) {
             code = 22; act = "快进";
@@ -1367,14 +1954,57 @@ public class AssistantService extends Service {
     String stripSourceWords(String t) {
         if (t == null) return "";
         String s = t;
-        // 长的在前：「夸克网盘」得先被吃掉，否则拆完剩一个孤零零的「网盘」
-        for (String p : new String[]{"百度网盘", "百度云盘", "百度云", "百度盘",
-                "夸克网盘", "夸克云盘", "夸克", "网盘", "云盘", "直链", "资源库"}) {
+        // 长的在前（「百度网盘」先于「网盘」），连后面的「的 / 里的 / 中的」一起吃掉：
+        // 只把「百度网盘」换成空格的话，「百度网盘的三国演义」会剩「的三国演义」，
+        // 拿去搜当然一条都搜不到（实测就是这么漏的）。
+        s = s.replaceAll("(百度网盘|百度云盘|百度盘|百度云|夸克网盘|夸克云盘|夸克|网盘|云盘)"
+                + "(里面|里边|里|中|上)?的?", " ");
+        for (String p : new String[]{"直链", "资源库"}) {
             s = s.replace(p, " ");
         }
         s = s.replaceAll("\\s+", " ").trim();
+        // 还是以「的」开头（「的 三国演义」）就掐掉
+        s = s.replaceAll("^的+", "").trim();
         // 全被剔光了（只说「用夸克网盘」）就交回原文，让上层问「想看什么」
         return s.length() == 0 ? t : s;
+    }
+
+    /** 从「1.5GB E01.[].mp4」里抠出「第1集」，抠不出来返回空串 */
+    String epLabel(String epName) {
+        if (epName == null) return "";
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("[Ee][Pp]?\\.?\\s*0*(\\d{1,3})(?![0-9])|第\\s*0*(\\d{1,3})\\s*[集话話]")
+                .matcher(epName);
+        if (m.find()) {
+            String n = m.group(1) != null ? m.group(1) : m.group(2);
+            try { return "第" + Integer.parseInt(n) + "集"; } catch (Exception ignored) {}
+        }
+        return "";
+    }
+
+    /**
+     * 这个 mp4 地址还活着吗？（只取响应头，不读正文）
+     *
+     * 必须带**闭区间** Range：服务端 /bd.mp4 不带 Range 会返回 502 —— 百度对
+     * 整片请求一律 403，服务端如实转发就成了 502。以前这里用 httpText 裸 GET，
+     * 于是每条百度链接都被判死链，用户听到的是「百度网盘里没找到」。
+     */
+    boolean mp4Alive(String url) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(5000);
+            c.setReadTimeout(8000);
+            c.setRequestProperty("Range", "bytes=0-1023");
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 8.1) AppleWebKit/537.36");
+            int code = c.getResponseCode();
+            return code == 200 || code == 206;
+        } catch (Exception e) {
+            Log.w(TAG, "mp4 probe fail: " + e.getClass().getSimpleName());
+            return false;
+        } finally {
+            if (c != null) try { c.disconnect(); } catch (Exception ignored) {}
+        }
     }
 
     /** 片名太长，念出来像报菜名 */
@@ -1440,6 +2070,128 @@ public class AssistantService extends Service {
         TvActivity.openExternal(this, movieService() + p.url);
     }
 
+    // ---------------- 「打开XX」启动 App（用户 2026-12-03 要求） ----------------
+    //
+    // 「打开百度网盘」「打开红果」「打开设置」。口头叫法千奇百怪，先查别名表，
+    // 再按 App 的显示名模糊匹配；都不认识就不接，交给后面的意图（闲聊 / 点播）。
+    // 「打开百度网盘播放沙丘」这种是在点播，不在这里接。
+
+    /** 口头叫法 → 包名。值也可以写成 "包名/Activity"（桌面那种不能走默认启动意图的）。 */
+    static final String[] APP_ALIAS = {
+        "百度网盘=com.baidu.netdisk.tv", "网盘=com.baidu.netdisk.tv", "百度云=com.baidu.netdisk.tv",
+        "红果=com.hongguotv.nativeapp", "红果短剧=com.hongguotv.nativeapp", "短剧=com.hongguotv.nativeapp",
+        "当贝市场=com.dangbeimarket", "应用商店=com.dangbeimarket", "软件商店=com.dangbeimarket",
+        "nplayer=com.newin.nplayer.pro", "n播放器=com.newin.nplayer.pro", "播放器=com.newin.nplayer.pro",
+        "夸克=com.quark.yun.tv", "夸克网盘=com.quark.yun.tv",
+        "openlist=com.tvmedia.openlist", "alist=com.tvmedia.openlist",
+        "优酷=com.youku.iot", "优酷视频=com.youku.iot",
+        "浏览器=com.mmbox.xbrowser", "xbrowser=com.mmbox.xbrowser",
+        "设置=com.android.settings", "系统设置=com.android.settings",
+        "桌面=com.dangbei1.tvlauncher/com.dangbei.launcher.ui.main.MainActivity",
+        "当贝桌面=com.dangbei1.tvlauncher/com.dangbei.launcher.ui.main.MainActivity",
+    };
+
+    static final java.util.regex.Pattern APP_OPEN_RE = java.util.regex.Pattern
+            .compile("^(打开|启动|开一下|开开|进入|帮我打开)(一下)?(.+)$");
+
+    /** 从「打开XX软件」里剥出应用名；不是这类话返回空 */
+    String appNameFrom(String text) {
+        if (text == null) return "";
+        java.util.regex.Matcher m = APP_OPEN_RE.matcher(text.trim());
+        if (!m.find()) return "";
+        String n = m.group(3).trim();
+        // 去掉尾巴上的「软件 / 应用 / app / 这个」
+        n = n.replaceAll("(软件|应用|app|APP|这个|那个|客户端)$", "").trim();
+        return n;
+    }
+
+    /** 应用名 -> 目标（包名 或 包名/Activity）；不认识返回 null */
+    String resolveApp(String name) {
+        String n = name.toLowerCase();
+        String best = null;
+        int bestLen = 0;
+        for (String e : APP_ALIAS) {
+            int eq = e.indexOf('=');
+            String a = e.substring(0, eq).toLowerCase(), v = e.substring(eq + 1);
+            if (a.length() <= bestLen) continue;
+            if (n.equals(a) || n.startsWith(a) || a.startsWith(n)) {
+                best = v;
+                bestLen = a.length();
+            }
+        }
+        if (best != null) return best;
+
+        // 别名表没有：按已装 App 的显示名模糊匹配（如用户叫法「当贝」→「当贝市场」）
+        try {
+            android.content.pm.PackageManager pm = getPackageManager();
+            android.content.Intent q = new android.content.Intent(android.content.Intent.ACTION_MAIN);
+            q.addCategory(android.content.Intent.CATEGORY_LEANBACK_LAUNCHER);
+            String nb = n.replaceAll("[\\s·\\-_.]", "");
+            for (android.content.pm.ResolveInfo ri : pm.queryIntentActivities(q, 0)) {
+                String pkg = ri.activityInfo.packageName;
+                if (pkg.equals(getPackageName()) || pkg.startsWith("com.alibaba")) continue;
+                CharSequence l = ri.loadLabel(pm);
+                if (l == null) continue;
+                String lab = l.toString().toLowerCase().replaceAll("[\\s·\\-_.]", "");
+                if (lab.length() < 2) continue;
+                if (lab.equals(nb) || lab.startsWith(nb) || nb.startsWith(lab)) {
+                    if (lab.length() > bestLen) { best = pkg; bestLen = lab.length(); }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "app label match failed", e);
+        }
+        return best;
+    }
+
+    boolean handleAppOpen(String text) {
+        String name = appNameFrom(text);
+        if (name.length() == 0) return false;
+        // 「打开百度网盘播放沙丘」是点播，不是单纯开 App；「播放器」是别名，先排除掉
+        if (!(name.equals("播放器") || name.equals("n播放器"))
+                && (name.contains("播放") || name.contains("看") || name.contains("里面的")
+                    || name.contains("里的"))) return false;
+        String target = resolveApp(name);
+        if (target == null) return false;
+        final String pkg = target.indexOf('/') > 0 ? target.substring(0, target.indexOf('/')) : target;
+        String label = name;
+        for (String e : APP_ALIAS) {
+            int eq = e.indexOf('=');
+            if (e.substring(eq + 1).equals(target) && eq > label.length()) label = e.substring(0, eq);
+        }
+        Log.i(TAG, "app open: " + text + " -> " + target);
+        say("正在打开" + label + "。");
+        musicUnlockUntil = 0;
+        try {
+            android.content.Intent i;
+            if (target.indexOf('/') > 0) {
+                i = new android.content.Intent();
+                i.setClassName(pkg, target.substring(target.indexOf('/') + 1));
+            } else {
+                i = getPackageManager().getLaunchIntentForPackage(pkg);
+                if (i == null) {
+                    // 没有启动入口的（被停用的 / 只有内部入口）：按入口 Activity 硬拉
+                    i = new android.content.Intent();
+                    i.setClassName(pkg, pkg + ".MainActivity");
+                }
+            }
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            Log.w(TAG, "startActivity failed, fallback su: " + e.getMessage());
+            sh("su -c am start -n " + target);
+        }
+        final String fl = label;
+        new Thread(new Runnable() { public void run() {
+            try { Thread.sleep(2500); } catch (Exception ignored) {}
+            fgAt = 0;                            // 这份缓存是开 App 之前的，作废
+            String fg = foregroundPkg();
+            Log.i(TAG, "app open result: fg=" + fg + " want=" + pkg);
+            if (fg == null || !fg.startsWith(pkg)) say(fl + "没打开，再试一次？");
+        }}).start();
+        return true;
+    }
+
     // ---------------- 短剧点播 ----------------
     /** 短剧相关说法：短剧 / 漫剧 / 微短剧 */
     boolean isDrama(String t) {
@@ -1472,11 +2224,10 @@ public class AssistantService extends Service {
     }
 
     /**
-     * 短剧点播：搜剧 -> 取某季分集 -> 整季交给播放器连播。
+     * 短剧点播：只走红果短剧 App（局域网遥控台接口搜剧、开播）。
      *
-     * 跟电影最大的不同是「集」：短剧一集两分钟，六十集起步，所以不能走
-     * 「一集一个地址」那套（每集都要回来问一次服务），而是一次把整季传进去，
-     * 由 TvActivity 自己接下一集；本季放完它会带着 nextSeasonId 再回来要下一季。
+     * 以前红果拿不到会退回自建 m3u8 中继（整季交给 TvActivity 连播），采集站太卡，
+     * 2026-12-03 用户决定彻底放弃 m3u8：红果打不开就播报收场，不再有退路。
      */
     void handleDrama(String text) throws Exception {
         handleDrama(text, "");
@@ -1531,7 +2282,7 @@ public class AssistantService extends Service {
 
         // 首选设备自带的红果短剧：正版片源、有观看记录、一集放完会自己接下一集。
         // 它左下角「扫码」会开一个局域网遥控台，直接调接口就能搜索并开播。
-        // 只有接口拿不到（弹窗打不开、App 没登录）才退回自建中继。
+        // m3u8 中继那条退路已经砍掉（很卡，用户 2026-12-03 放弃），接口拿不到就明确播报。
         new Thread(new Runnable() {
             public void run() { say("正在打开红果短剧"); }
         }).start();
@@ -1543,53 +2294,14 @@ public class AssistantService extends Service {
             lastDramaAt = System.currentTimeMillis();
             return;
         }
-        Log.w(TAG, "hongguo app miss, fallback to relay: " + kw);
-        musicUnlockUntil = System.currentTimeMillis() + 2 * 60 * 1000L;
-        silenceStreams();
-
-        DramaClient client = new DramaClient(movieService());
-        List<DramaClient.Show> shows = client.search(kw);
-        if (shows.isEmpty()) {
-            Log.i(TAG, "drama not found: " + kw);
-            musicUnlockUntil = 0;
-            say("没找到" + kw + "这部短剧。");
-            TvActivity.closeMovie();
-            if (TvActivity.instance == null) silenceStreams();
-            return;
-        }
-
-        // 服务端已经按「完全同名 > 以关键词开头 > 包含」排好序了，短剧不需要再让
-        // 大模型挑（片名基本是唯一的，歧义只在「第几季」，而那是要排在最前的）。
-        DramaClient.Show pick = shows.get(0);
-        DramaClient.Detail d = client.detail(pick.id, pick.source);
-        // 这条线路取不到分集就换下一部同名片试试
-        for (int i = 1; i < shows.size() && d.eps.isEmpty(); i++) {
-            pick = shows.get(i);
-            d = client.detail(pick.id, pick.source);
-        }
-        if (d.eps.isEmpty()) {
-            Log.w(TAG, "drama no episodes: " + kw);
-            musicUnlockUntil = 0;
-            say("找到" + kw + "，但取不到播放地址。");
-            TvActivity.closeMovie();
-            if (TvActivity.instance == null) silenceStreams();
-            return;
-        }
-
-        String[] urls = new String[d.eps.size()];
-        String[] names = new String[d.eps.size()];
-        for (int i = 0; i < d.eps.size(); i++) {
-            urls[i] = d.eps.get(i).url;
-            names[i] = d.eps.get(i).name;
-        }
-        String title = d.name.length() > 0 ? d.name : pick.name;
-        if (d.season > 1) title = title + "（第" + d.season + "季）";
-        Log.i(TAG, "drama: " + title + " | " + pick.source + " | 全" + urls.length
-                + "集 | next=" + d.nextId);
-        say("正在播放" + title + "，共" + urls.length + "集。");
-        lastDramaKw = kw;
-        lastDramaAt = System.currentTimeMillis();
-        TvActivity.openDrama(this, title, urls, names, d.nextId, pick.source);
+        // m3u8 中继那条退路已经砍掉（用户 2026-12-03：「m3u8那些视频源不要，放弃 很卡」）：
+        // 原来红果打不开就退回自建中继连播，采集站分片 502 / 卡顿，体验比不播还差。
+        // 现在红果打不开就明确告诉用户并收掉等待画面，不再有任何 m3u8 退路。
+        Log.w(TAG, "hongguo app miss, no fallback: " + kw);
+        musicUnlockUntil = 0;
+        say("红果短剧暂时打不开，" + kw + "先看不了。");
+        TvActivity.closeUi();
+        if (TvActivity.instance == null) silenceStreams();
     }
 
     // ---------------- 红果短剧 App 内点播 ----------------
@@ -2535,6 +3247,18 @@ public class AssistantService extends Service {
     String preparePlayableUrl(String url) {
         if (url == null || url.length() == 0) return null;
         if (!url.startsWith("http")) return null;
+        String low = url.toLowerCase();
+        // 单文件 mp4（百度/夸克网盘代理）不能按 m3u8 那样下 512KB 去认：
+        // 百度非会员实测 0.04MB/s，512KB 要十几秒，8 秒读超时一到 httpText 返回
+        // null，整条链接被判死链 —— 表现就是「百度网盘里没找到」，其实链接是好的。
+        // 只读 1KB 确认有响应就把地址交出去，能不能流畅放由播放器和限速决定。
+        if (low.contains(".mp4")) {
+            // 必须带闭区间的 Range：服务端 /bd.mp4 不带 Range 会拿到 502
+            // （百度对整片请求一律 403），以前这里当死链处理，把好链接毙了。
+            boolean alive = mp4Alive(url);
+            Log.i(TAG, "mp4 probe " + (alive ? "ok" : "FAIL") + ": " + url);
+            return alive ? url : null;
+        }
         try {
             String body = httpText(url, 512 * 1024);
             if (body == null) return null;
@@ -2628,7 +3352,27 @@ public class AssistantService extends Service {
             c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 8.1) AppleWebKit/537.36");
             int code = c.getResponseCode();
             if (code < 200 || code >= 300) return null;
-            InputStream is = c.getInputStream();
+            return _readBody(c, max);
+        } finally {
+            try { c.disconnect(); } catch (Exception ignored) {}
+        }
+    }
+
+    /**
+     * 和 httpText 一样，但 4xx/5xx 也把正文交出来。
+     * /bdapp/play 把失败原因写在 JSON 里（404 网盘里没有、409 电视正忙、502 搜索出错），
+     * 用 httpText 一律变成 null，用户听到的是「服务没响应」—— 其实是没找到。
+     */
+    String httpBody(String url, int max, int readMs) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        try {
+            c.setConnectTimeout(5000);
+            c.setReadTimeout(readMs);
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 8.1) AppleWebKit/537.36");
+            int code = c.getResponseCode();
+            InputStream is = null;
+            try { is = code >= 400 ? c.getErrorStream() : c.getInputStream(); } catch (Exception ignored) {}
+            if (is == null) return null;
             ByteArrayOutputStream bo = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n, total = 0;
@@ -2642,6 +3386,20 @@ public class AssistantService extends Service {
         } finally {
             try { c.disconnect(); } catch (Exception ignored) {}
         }
+    }
+
+    private String _readBody(HttpURLConnection c, int max) throws Exception {
+        InputStream is = c.getInputStream();
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n, total = 0;
+        while ((n = is.read(buf)) > 0) {
+            bo.write(buf, 0, n);
+            total += n;
+            if (total > max) break;
+        }
+        is.close();
+        return new String(bo.toByteArray(), "UTF-8");
     }
 
     /** 直播播放中的控制词 */
@@ -3228,6 +3986,52 @@ public class AssistantService extends Service {
         } catch (Exception e) {
             Log.w(TAG, "llm title failed", e);
             return "";
+        }
+    }
+
+    /**
+     * 片名是电影还是电视剧？交给大模型判断。
+     *
+     * 服务端自己只会按「分享里有几个带集号的文件」猜：碰到「沙丘1-2」这种两部曲
+     * 合集，1 和 2 都被当成集号，电影就被当成剧集 —— 整套转存 + 改名成「沙丘 第2集」。
+     * 用户 2026-12-03 指定用大模型判断，服务端拿这个结果决定整套转存还是只转一个文件。
+     *
+     * @return 1 剧集，0 电影，-1 没问出来（服务端退回自己的规则）
+     */
+    int llmIsSeries(final String title) {
+        try {
+            java.util.concurrent.FutureTask<Integer> task = new java.util.concurrent.FutureTask<Integer>(
+                    new java.util.concurrent.Callable<Integer>() {
+                        public Integer call() { return llmIsSeriesBlocking(title); }
+                    });
+            llmExec.execute(task);
+            try {
+                return task.get(6, TimeUnit.SECONDS);
+            } catch (java.util.concurrent.TimeoutException te) {
+                task.cancel(true);
+                Log.w(TAG, "llm series timeout");
+                return -1;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "llm series failed", e);
+            return -1;
+        }
+    }
+
+    int llmIsSeriesBlocking(String title) {
+        try {
+            String sys = "判断一个片名是电视剧/剧集（含动画番剧、系列纪录片）还是单部电影。"
+                    + "只回答两个字之一：剧集 或者 电影。不要解释。";
+            String r = askLLMOnce(sys, "《" + title + "》", 6);
+            if (r == null) return -1;
+            r = r.trim();
+            if (r.contains("剧")) return 1;
+            if (r.contains("电影")) return 0;
+            Log.i(TAG, "llm series unclear: " + r);
+            return -1;
+        } catch (Exception e) {
+            Log.w(TAG, "llm series failed", e);
+            return -1;
         }
     }
 
