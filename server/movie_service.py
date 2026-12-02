@@ -1039,6 +1039,19 @@ class H(BaseHTTPRequestHandler):
                     self._json({"ok": False, "msg": str(e)}, 500)
                 return
 
+            # 只搜不转：排查「搜不到 / 搜错了」用。wd=片名&alias=a,b
+            if u.path == "/bdapp/probe":
+                if not wd:
+                    self._json({"ok": False, "msg": "缺少 wd"}, 400)
+                    return
+                try:
+                    aliases = [a for a in re.split(r"[|,，、;；]", (q.get("alias") or [""])[0]) if a.strip()]
+                    rows = baidu_source.probe(wd, aliases)
+                    self._json({"ok": True, "wd": wd, "alias": aliases, "cands": rows})
+                except Exception as e:
+                    self._json({"ok": False, "msg": str(e)}, 500)
+                return
+
             # 百度网盘 App 自己播：服务端只做「搜片 → 转存到 /年/月/日 → adb 点开」。
             # 这个号是 SVIP，App 里是满速原画；/bd.mp4 那条代理受非会员限速，
             # 0.14MB/s 对 1.5GB 一集根本放不动，只剩兜底价值。
@@ -1058,10 +1071,12 @@ class H(BaseHTTPRequestHandler):
                     # 电影还是电视剧：助手端大模型判断（1/0）；没传就按分享里的文件猜
                     sq = (q.get("series") or [""])[0]
                     series = True if sq == "1" else (False if sq == "0" else None)
+                    # 别名（助手端大模型给的另一种写法/英文名），文件名对不上片名时用它兜
+                    aliases = [a for a in re.split(r"[|,，、;；]", (q.get("alias") or [""])[0]) if a.strip()]
                     host = "http://" + (self.headers.get("Host") or ("127.0.0.1:%d" % PORT))
                     try:
-                        items = baidu_source.search(wd, ep=ep, host=host, limit=1, max_probe=3,
-                                                    series=series, lean=True)
+                        items = baidu_source.search(wd, ep=ep, host=host, limit=1, max_probe=5,
+                                                    series=series, lean=True, aliases=aliases)
                     except Exception as e:
                         self._json({"ok": False, "stage": "search",
                                     "msg": "%s: %s" % (type(e).__name__, e)}, 502)

@@ -289,10 +289,14 @@ def _share_ctx(sid, pwd=""):
             "&web=1&app_id=250528&clienttype=0" % (surl, int(time.time() * 1000)),
             {"pwd": pwd}, ck))
         if j.get("errno") != 0:
-            raise RuntimeError("提取码不对 errno=%s" % j.get("errno"))
-        rk = j.get("randsk") or ""
-        if rk:
-            ck += "; BDCLND=" + rk
+            # 帖子里的提取码常是隔壁迅雷链接的（百度链接本身没码）。验证不过就当没码
+            # 接着往下走，分享真要码的话下面列目录时会再报 -9。
+            print("[baidu] 提取码 %s 验证失败 errno=%s，改按无码分享试" % (pwd, j.get("errno")))
+            pwd = ""
+        else:
+            rk = j.get("randsk") or ""
+            if rk:
+                ck += "; BDCLND=" + rk
     html = _text("https://pan.baidu.com/s/" + sid, None, ck)
     mu = re.search(r'"share_uk":"(\d+)"', html)
     ms = re.search(r'"shareid":(\d+)', html)
@@ -414,7 +418,229 @@ def _sweep_junk(dest, base):
         pass
 
 
-def ensure(sid, pwd="", ep=0, title="", series=None):
+_CN_DIGIT = {"零": "0", "一": "1", "二": "2", "两": "2", "三": "3", "四": "4",
+             "五": "5", "六": "6", "七": "7", "八": "8", "九": "9",
+             "Ⅰ": "1", "Ⅱ": "2", "Ⅲ": "3", "Ⅳ": "4", "Ⅴ": "5", "Ⅵ": "6"}
+
+
+def _norm(s):
+    """片名/文件名归一化：小写、去空白和标点、结尾的中文数字/罗马数字转阿拉伯数字。
+
+    「战狼二」「战狼Ⅱ」「战狼2」「 Wolf Warrior 2 」要能对上同一个东西。
+    只转**结尾**的数字：「三国演义」的「三」是片名的一部分，不能变成「3国演义」。
+    """
+    s = (s or "").lower()
+    s = re.sub(r"第\s*([一二三四五六七八九])\s*[部季]$", lambda m: _CN_DIGIT[m.group(1)], s)
+    s = re.sub(r"([一二三四五六七八九ⅡⅢⅣⅤⅥ])(?=\s*(?:[(\[【].*)?$)",
+               lambda m: _CN_DIGIT[m.group(1)], s)
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", s)
+
+
+_BRACKETS = re.compile(r"[\[\]【】()（）《》「」]")
+
+
+def _norm_t(s):
+    """帖子标题的归一化：把括号变成「|」保留下来当分隔符。
+    「[热辣滚烫] [喜剧] [2024]」去掉括号后片名后面紧跟「喜剧」，会被判成另一部。"""
+    s = _BRACKETS.sub("|", s or "")
+    s = (s or "").lower()
+    s = re.sub(r"第\s*([一二三四五六七八九])\s*[部季]\s*(?=\||$)", lambda m: _CN_DIGIT[m.group(1)], s)
+    s = re.sub(r"([一二三四五六七八九ⅡⅢⅣⅤⅥ])(?=\s*(?:[(\[【].*)?$)",
+               lambda m: _CN_DIGIT[m.group(1)], s)
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff|]+", "", s)
+
+
+def title_keys(title, aliases=None):
+    """片名 + 别名 -> 归一化后的匹配键（去重、空的剔掉、长的在前）。"""
+    keys = []
+    for k in [title] + list(aliases or []):
+        k = _norm(k)
+        if len(k) >= 2 and k not in keys:
+            keys.append(k)
+    keys.sort(key=len, reverse=True)
+    return keys
+
+
+_TECH = re.compile(r"(1080p|2160p|720p|480p|1080|2160|720|480|4k|8k|h26[45]|x26[45]|hevc|av1|10bit|webdl|webrip|web"
+                   r"|bluray|bdremux|remux|hdr10|hdr|dvdrip|hdtv|bd|ddp?5[_.]?1|dd5[_.]?1|dts|atmos|aac|ac3"
+                   r"|flac|itunes|amaz0n|nf|dsnp|hulu|adj|中英字幕|双语字幕|简繁|中字|字幕|国语|粤语|英语"
+                   r"|日语|双语|超清|高清|修复|内嵌|完结|全\d+集|第[一二三四五六七八九十\d]+部|码率|纯净版|正版|"
+                   r"|s\d{1,2}e\d{1,3}(?!\d)|ep?\d{1,3}(?!\d))")
+
+
+def _stem(name):
+    """文件名去掉扩展名、规格词（1080p/x265/字幕…）再归一化，剩下的才是片名部分。"""
+    s = (name or "").rsplit("/", 1)[-1]
+    s = os.path.splitext(s)[0]
+    return _TECH.sub("", _norm(s))
+
+
+def _fuzzy(s, k):
+    """
+    分享主为了防屏蔽会把片名改掉一两个字：「我不是Y神」「我-B-是-Y-神」「沙Q」。
+    片名的字按顺序都在、中间最多夹两个字、允许个别字被**换成字母/数字**，就算对得上。
+    只换成字母数字：「哪吒之魔童降世」和「哪吒之魔童闹海」差的是汉字，不算同一个。
+
+    返回匹配起点（-1 = 对不上）。
+    """
+    import itertools
+    n = len(k)
+    if n < 2 or len(s) > 80:
+        return -1
+    if n < 4:
+        # 两三个字的片名：「沙Q」「战L1-2」。只允许换成字母/数字，「战警」撞不上「战狼」
+        for r in range(n):
+            m = re.search(r".{0,2}".join("[a-z0-9]" if j == r else re.escape(c)
+                                           for j, c in enumerate(k)), s)
+            if m:
+                return m.start()
+        return -1
+    gap = r".{0,2}"
+    m = re.search(gap.join(re.escape(c) for c in k), s)
+    if m:
+        return m.start()
+    # 允许换掉 1 个字（4 个字以上允许换 2 个：「流浪DQ」「我B是Y神」）
+    for r in (2, 1):
+        if (r == 2 and n < 4) or (r == 1 and n < 4):
+            continue
+        for rep in itertools.combinations(range(n), r):
+            pat = gap.join("[a-z0-9]" if j in rep else re.escape(c) for j, c in enumerate(k))
+            m = re.search(pat, s)
+            if m:
+                return m.start()
+    return -1
+
+
+def _score_stem(stem, k):
+    """
+    片名键在文件名（已去规格词）里的匹配分：0 对不上。
+
+    6 文件名就是片名；5 片名在开头（后面跟年份/集数）；4 片名在中间；
+    3 防屏蔽改名（我不是Y神）或片名后面紧跟数字/汉字的另一种情况；
+    2 片名前后紧挨着汉字（战狼传说 / 名模大战狼人：多半另一部）。
+    """
+    if not stem:
+        return 0
+    if stem == k:
+        return 6
+    i = stem.find(k)
+    if i >= 0:
+        s = 5 if i == 0 else 4           # 片名在最前面（后面跟年份/集数）比夹在中间强
+        rest = stem[i + len(k):]
+        nxt = rest[:1]
+        pre = stem[i - 1:i] if i else ""
+        if not k[-1].isdigit():
+            if re.match(r"(19|20)\d{2}", rest):
+                pass                     # 战狼2017：片名后面是年份，不是续集编号
+            elif nxt.isdigit() and nxt != "1":
+                s -= 3                    # 战狼2：另一部（战狼1 算同一部）
+            elif _cjk(nxt):
+                s -= 2                    # 战狼传说：片名后面紧跟汉字，另一部
+            if _cjk(pre):
+                s -= 2                    # 名模大战狼人：片名前面紧挨汉字，另一部
+        return s
+    p = _fuzzy(stem, k)
+    if p < 0:
+        return 0
+    s = 3
+    if p > 0 and _cjk(stem[p - 1:p]):
+        s -= 2                           # 冰血长J一湖：片名前面紧挨汉字，另一部
+    elif stem[-1:] in "23456789" and not k[-1:].isdigit():
+        s -= 1                           # 流浪D球2：改名后面还带续集编号
+    return s
+
+
+_ID_JUNK = re.compile(r"\s*id\s*[:：]\s*\d+\s*$", re.I)
+
+
+def _folder_stem(path):
+    """文件所在那一级目录名（去规格词、去「id：38191」这种上传者的编号）。"""
+    if "/" not in (path or ""):
+        return ""
+    d = path.rsplit("/", 1)[0].rsplit("/", 1)[-1]
+    return _TECH.sub("", _norm(_ID_JUNK.sub("", d)))
+
+
+def _match_files(files, title, aliases=None):
+    """
+    分享里的视频，哪些真的是这部片。
+
+    为什么要这一步：聚合接口搜「战狼」回来的帖子里，百度链接指向的往往是
+    「2026合集」这种大杂烩 —— 帖子正文提到了战狼，分享里却一部都没有，
+    以前 _pick 直接挑最小的 1080p 就播了（实测播出 Models vs Werewolves）。
+    现在**文件名或所在目录名里必须有片名/别名**，对不上的分享整个跳过。
+
+    续集区分：「战狼」不会匹配到「战狼2」（片名本身不带数字、文件名里
+    片名后面紧跟数字的，算另一部），同一分享里两部都有时只留对得上的那部。
+
+    返回 [(文件, 分数)]，分数见 _score_stem；目录名按同一套规则打分但只作
+    兜底（整套剧的集数常叫 01.mp4，片名只在目录上）；再往上的祖先目录命中只给 1。
+    """
+    keys = title_keys(title, aliases)
+    if not keys:
+        return [(f, 6) for f in files]
+    out = []
+    for f in files:
+        path = f.get("path") or ""
+        name = f.get("server_filename") or path.rsplit("/", 1)[-1]
+        stem = _stem(name)
+        folder = _folder_stem(path)
+        best = 0
+        # 文件名自己有 ≥3 个汉字却对不上片名（「第一部-哪吒之魔童降世」），那是另一部，
+        # 不能靠目录名混进来；1080P / 01 / 过年 这种没名字的才用目录名兜底
+        named = len(re.findall(r"[\u4e00-\u9fff]", stem)) >= 3
+        for k in keys:
+            own = _score_stem(stem, k)
+            # 「战狼1-2/2.1080p.mp4」：文件名就是个序号，目录名说是第几部
+            if stem.isdigit() and k[-1:].isdigit() and stem == k[-1]:
+                own = max(own, 4)
+            best = max(best, own)
+            if own == 0 and folder and not named:
+                # 靠目录名对上的最多给 2：文件名自己对上的（哪怕只是「之过年」）排在前面
+                best = max(best, min(2, _score_stem(folder, k)))
+            if best == 0 and k in _norm(path.rsplit("/", 1)[0] if "/" in path else ""):
+                best = 1
+        if best:
+            out.append((f, best))
+    return out
+
+
+def _accept(files, title, aliases, series, trust):
+    """
+    这个分享能不能用：能用就返回缩小后的视频列表，不能返回 []。
+
+    - 文件/目录名对上片名：用对得上的那些。
+    - 单文件分享：文件名常是英文名对不上，信帖子标题（trust）。
+    - 对不上但看着是一整套（≥2 个带序号）：模型没说是电影、或帖子标题对得上，放行。
+      「速度与激情 1-9」这种系列电影也走这里，_pick 会挑第 1 部。
+    - 其余一律跳过 —— 宁可说没找到，也不能播一部不相干的。
+    """
+    scored = _match_files(files, title, aliases)
+    top = max([s for _, s in scored] or [0])
+    if len(files) == 1:
+        return files if (top >= 2 or trust) else []
+    # 文件名全是 4K / 1080P 这种版本名、片名只在帖子标题上：信标题
+    if trust and not scored and all(
+            len(re.findall(r"[\u4e00-\u9fff]", _stem(f.get("server_filename") or ""))) < 3
+            for f in files):
+        return files
+    if top >= 2:
+        return [f for f, s in scored if s == top]
+    if _is_series(files) and (series is not False or trust):
+        return files
+    return []
+
+
+def pick_title_files(files, title, aliases=None):
+    """_match_files 之后只留最高分那一档；一个都对不上返回 []。"""
+    scored = _match_files(files, title, aliases)
+    if not scored:
+        return []
+    top = max(s for _, s in scored)
+    return [f for f, s in scored if s == top]
+
+
+def ensure(sid, pwd="", ep=0, title="", series=None, aliases=None, trust=False):
     """
     把分享里**某一集**转存到 /年/月/日/，返回那个文件的信息。
 
@@ -439,6 +665,13 @@ def ensure(sid, pwd="", ep=0, title="", series=None):
     files = _share_videos(shareid, uk, ck)
     if not files:
         raise RuntimeError("分享里没有视频")
+    if title:
+        # 文件名/目录名里得有片名：大杂烩分享直接跳过，别挑一个不相干的 1080p 就播。见 _accept
+        keep = _accept(files, title, aliases, series, trust)
+        if keep:
+            files = keep
+        else:
+            raise RuntimeError("分享里没有《%s》" % title)
     by_llm = series is not None
     if series is None:
         series = _is_series(files)
@@ -687,9 +920,11 @@ def _pick(files, ep=0):
 def _records(payload):
     out = []
     for it in (payload.get("list") or []):
-        body = it.get("answer") or it.get("copyText") or ""
-        body = str(body).replace("↵", "\n").replace("<br>", "\n")
-        out.append({"title": re.sub(r"\s+", " ", str(it.get("question") or "")).strip(),
+        body = str(it.get("answer") or it.get("copyText") or "")
+        body = body.replace("↵", "\n").replace("<br>", "\n")
+        # 有的接口 question 是空的，帖子标题在正文第一行
+        title = str(it.get("question") or "").strip() or body.strip().split("\n")[0]
+        out.append({"title": re.sub(r"\s+", " ", title).strip()[:80],
                     "body": re.sub(r"\s+", " ", body).strip()})
     return out
 
@@ -707,41 +942,93 @@ def candidates(title, limit=6):
             continue
         for rec in recs:
             blob = rec["title"] + "\n" + rec["body"]
+            # 夸克/迅雷的链接常带自己的 ?pwd=，和百度的提取码挨在一起，
+            # 以前会抓错（实测拿到迅雷的码，百度报「提取码不对」）。先把别家链接抹掉。
+            clean = re.sub(r"https?://(?!pan\.baidu\.com)\S+", " ", blob)
             for m in BD_RE.finditer(blob):
                 sid = m.group(1)
                 if sid in seen:
                     continue
                 seen.add(sid)
                 # 提取码只在本链接附近找，别抓到下一个网盘的
-                slot = blob[max(0, m.start() - 30):m.end() + 100]
+                a, b2 = m.start(), m.end()
+                slot = clean[max(0, a - 40):a] + " " + clean[b2:b2 + 80]
                 pwd = ""
                 for p in PWD_RES:
                     mm = p.search(slot)
                     if mm:
                         pwd = mm.group(1)
                         break
-                got.append({"sid": sid, "pwd": pwd, "blob": blob})
+                got.append({"sid": sid, "pwd": pwd, "blob": blob, "t": rec["title"]})
     return got[:limit]
 
 
+def _cjk(ch):
+    return bool(ch) and "\u4e00" <= ch <= "\u9fff"
+
+
+def _sequel(rest, core):
+    """片名后面跟的是不是续集编号（战狼2 / 流浪地球2）。年份、「1-2 合集」的 12、战狼1 都不算。"""
+    if core[-1].isdigit():
+        return False
+    # 「流浪地球2（2023）」归一化后是「流浪地球22023」：编号后面紧挨着年份
+    if re.match(r"[2-9](19|20)\d{2}", rest):
+        return True
+    if re.match(r"(19|20)\d{2}", rest):
+        return False
+    m = re.match(r"(\d{1,2})", rest)
+    if not m:
+        return False
+    return 2 <= int(m.group(1)) <= 9
+
+
 def _rank(item, title):
-    blob = item["blob"].lower()
+    """
+    帖子和片名有多像。
+
+    以**帖子标题**为主：「名模大战狼人」正文里有「战狼」两个字，但它不是《战狼》；
+    「战狼1-2」「[2015] 战狼」标题以片名开头/片名后面紧跟年份或数字，才是对得上的。
+    正文里只对上前两个字的（合集「沙丘1-2」搜「沙丘2」）给个保底分。
+    """
+    blob = (item["blob"] or "").lower()
     flat = re.sub(r"[\s《》]", "", blob)
-    core = re.sub(r"[《》\s]", "", title or "").lower()
+    core = _norm(title or "")
+    t = _norm_t(item.get("t") or "")
     s = 0
-    if core and core in flat:
-        s += 50
-    elif len(core) >= 2 and core[:2] in flat:
-        # 合集常写成「沙丘1-2」，完整片名对不上，取前两个字兜一层
-        s += 30
+    if core:
+        i = t.find(core)
+        if i >= 0:
+            nxt = t[i + len(core):i + len(core) + 1]
+            pre = t[i - 1:i] if i else ""
+            sequel = _sequel(t[i + len(core):], core)
+            if not _cjk(nxt) and not _cjk(pre) and not sequel:
+                s += 60 if i == 0 else 55     # 战狼2 / 2015战狼：片名后面是数字/字母/结尾
+            else:
+                s += 30                       # 大战狼人 / 捍战狼 / 流浪地球2：另一部
+        elif core in flat:
+            s += 30
+        elif len(core) >= 2 and core[:2] in flat:
+            s += 20
     if "1080" in blob:
         s += 8
     if "4k" in blob or "2160" in blob:
         s += 2
-    for k in ("预告", "花絮", "解说"):
+    for k in ("预告", "花絮", "解说", "纪录片", "幕后"):
         if k in blob:
-            s -= 30
+            s -= 30                      # 《热辣滚烫》幕后纪录片 不是《热辣滚烫》
     return s
+
+
+def _tight(item, title):
+    """帖子标题里片名是不是独立出现（前后不挨汉字、后面不是续集编号）。单文件分享靠它决定信不信。"""
+    core = _norm(title or "")
+    t = _norm_t(item.get("t") or "")
+    i = t.find(core) if core else -1
+    if i < 0:
+        return False
+    nxt = t[i + len(core):i + len(core) + 1]
+    return not _cjk(nxt) and not _cjk(t[i - 1:i] if i else "") \
+        and not _sequel(t[i + len(core):], core)
 
 
 def _pretty(n):
@@ -906,7 +1193,8 @@ def _local_hit(title, ep, series):
     return None
 
 
-def search(title, year=None, limit=1, max_probe=4, host="", ep=0, series=None, lean=False):
+def search(title, year=None, limit=1, max_probe=4, host="", ep=0, series=None, lean=False,
+           aliases=None):
     """片名 -> 可播条目（与 /search 同构）。url 是本机 /bd.mp4 代理。
 
     ep：剧集要第几集（0 = 从第 1 集开始，见 _pick）。
@@ -944,9 +1232,19 @@ def search(title, year=None, limit=1, max_probe=4, host="", ep=0, series=None, l
     while len(out) < limit and probed < max_probe:
         if not cands and not fetched:
             fetched = True
-            got = candidates(title)
+            # 先按片名搜聚合接口；一条候选都没有再拿别名（英文名/另一种数字写法）搜一次
+            for term in [title] + [a for a in (aliases or []) if a and a != title]:
+                try:
+                    got = candidates(term)
+                except Exception as e:
+                    print("[baidu] 搜 %s 失败: %s" % (term, e))
+                    got = []
+                if got:
+                    break
             for c in got:
-                c["score"] = _rank(c, title)
+                terms = [title] + [a for a in (aliases or []) if a]
+                c["score"] = max([_rank(c, t) for t in terms] or [0])
+                c["trust"] = any(_tight(c, t) for t in terms)
             got.sort(key=lambda x: -x["score"])
             cands.extend([c for c in got if c["score"] >= 20])
         if not cands:
@@ -954,7 +1252,8 @@ def search(title, year=None, limit=1, max_probe=4, host="", ep=0, series=None, l
         c = cands.pop(0)
         probed += 1
         try:
-            f = ensure(c["sid"], c["pwd"], ep, title, series=series)
+            f = ensure(c["sid"], c["pwd"], ep, title, series=series, aliases=aliases,
+                       trust=c.get("trust"))
             fsid = f["fs_id"]
             if lean:
                 url, mbps = "", 0.0
@@ -993,6 +1292,43 @@ def search(title, year=None, limit=1, max_probe=4, host="", ep=0, series=None, l
         except Exception as e:
             print("[baidu] 跳过 %s: %s" % (c["sid"][:12], e))
             continue
+    return out
+
+
+def probe(title, aliases=None, limit=6):
+    """
+    只搜不转：看某个片名在聚合接口里能搜到哪些分享、每个分享里的视频哪些对得上片名。
+
+    给排查「搜不到 / 搜错了」用（/bdapp/probe?wd=片名&alias=别名），不碰网盘。
+    """
+    res = []
+    seen = set()
+    for term in [title] + [a for a in (aliases or []) if a and a != title]:
+        for c in candidates(term):
+            if c["sid"] in seen:
+                continue
+            seen.add(c["sid"])
+            terms = [title] + [a for a in (aliases or []) if a]
+            c["score"] = max([_rank(c, t) for t in terms] or [0])
+            c["trust"] = any(_tight(c, t) for t in terms)
+            res.append(c)
+        if res:
+            break
+    res.sort(key=lambda x: -x["score"])
+    out = []
+    for c in res[:limit]:
+        row = {"sid": c["sid"], "score": c["score"], "pwd": c.get("pwd") or "",
+               "trust": bool(c.get("trust")), "title": c["blob"][:60].replace("\n", " ")}
+        try:
+            shareid, uk, ck = _share_ctx(c["sid"], c["pwd"])
+            files = _share_videos(shareid, uk, ck)
+            keep = _accept(files, title, aliases, None, row["trust"])
+            row["videos"] = len(files)
+            row["hit"] = [((f.get("path") or "").rsplit("/", 1)[-1])[:60] for f in keep[:6]]
+            row["ok"] = bool(keep)
+        except Exception as e:
+            row["error"] = str(e)[:80]
+        out.append(row)
     return out
 
 

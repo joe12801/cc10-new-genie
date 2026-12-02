@@ -304,7 +304,7 @@ public class TvActivity extends Activity implements SurfaceHolder.Callback {
     void loadNextSeason() {
         String b = "";
         try { b = AssistantService.movieServiceStatic(); } catch (Exception ignored) {}
-        if (b.length() == 0) b = "http://192.168.2.200:8897";
+        if (b.length() == 0) b = "http://192.168.2.221:8897";
         DramaClient.Detail d = new DramaClient(b).detail(nextSeasonId, dramaSource);
         if (d.eps.isEmpty()) {
             Log.w(TAG, "next season empty: " + nextSeasonId);

@@ -69,7 +69,7 @@ public class AssistantService extends Service {
         startForeground(1, buildNotification("喊天猫精灵+问题即可对话"));
         applyAudio();
         music = new MusicPlayer(am, cfg("music_url", "http://192.168.2.221:2233"), cfg("music_token", ""));
-        live = new LiveTv(am, cfg("tv_playlist", "http://192.168.2.200:8898/live.m3u"));
+        live = new LiveTv(am, cfg("tv_playlist", "http://192.168.2.221:8899/m3u"));
         live.setContext(this);
         live.setFallback(cfg("tv_playlist_fallback", "http://192.168.2.221:8899/m3u"));
         liveRef = live;
@@ -635,17 +635,45 @@ public class AssistantService extends Service {
      */
     static final long MUTE_TICK_MS = 120;
 
-    void loadConfig() {
+    static final String[] CFG_FALLBACKS = {"config.bak2", "config.json.bak", "config.bak"};
+
+    /** 读一个 JSON 配置文件；文件不存在 / 是空的 / 解析不了都返回 null */
+    JSONObject readCfgFile(String name) {
+        File f = new File(getFilesDir(), name);
+        if (!f.exists() || f.length() == 0) return null;
         try {
-            File f = new File(getFilesDir(), "config.json");
-            if (f.exists()) {
-                BufferedReader r = new BufferedReader(new FileReader(f));
-                StringBuilder sb = new StringBuilder(); String l;
-                while ((l = r.readLine()) != null) sb.append(l);
-                r.close();
-                cfg = new JSONObject(sb.toString());
+            BufferedReader r = new BufferedReader(new FileReader(f));
+            StringBuilder sb = new StringBuilder(); String l;
+            while ((l = r.readLine()) != null) sb.append(l);
+            r.close();
+            JSONObject o = new JSONObject(sb.toString());
+            return o.length() > 0 ? o : null;
+        } catch (Exception e) {
+            Log.w(TAG, "cfg " + name + " 读不出来: " + e.getMessage());
+            return null;
+        }
+    }
+
+    void loadConfig() {
+        // 2026-12-03 踩过：config.json 被清成 0 字节，所有配置都退回默认 ——
+        // movie_service 默认指向早就没了的 .200、llm_key 为空，点播全部失败。
+        // 现在读不到就依次退回备份文件，别让一个坏文件把整台机器搞哑。
+        JSONObject o = null;
+        String from = "config.json";
+        try {
+            o = readCfgFile("config.json");
+            for (int i = 0; o == null && i < CFG_FALLBACKS.length; i++) {
+                o = readCfgFile(CFG_FALLBACKS[i]);
+                from = CFG_FALLBACKS[i];
             }
-        } catch (Exception e) { Log.e(TAG, "cfg", e); }
+            if (o == null) o = new JSONObject();
+        } catch (Exception e) { Log.e(TAG, "cfg", e); o = new JSONObject(); }
+        if (!"config.json".equals(from)) {
+            Log.e(TAG, "config.json 坏了/是空的，改用 " + from);
+            // 顺手把备份写回 config.json，下次就不用再退回备份
+            writeCfgFile("config.json", o);
+        }
+        cfg = o;
         // genie_volume：精灵那组音频流压到多少。0 = 彻底无声（实测不会打 Muted 标记，
         // 不会触发禁唤醒）；若某天唤醒失效，把它改成 1 即可回滚，无需重新打包。
         try { SILENT_VOL = Integer.parseInt(cfg.optString("genie_volume", "0")); } catch (Exception ignored) {}
@@ -674,25 +702,48 @@ public class AssistantService extends Service {
     /** 只改一个键并写回 config.json，其余配置原样保留；写不进去时退到独立文件 */
     boolean saveCfg(String key, String val) {
         try {
-            File f = new File(getFilesDir(), "config.json");
-            JSONObject o = new JSONObject();
-            if (f.exists()) {
-                BufferedReader r = new BufferedReader(new FileReader(f));
-                StringBuilder sb = new StringBuilder(); String l;
-                while ((l = r.readLine()) != null) sb.append(l);
-                r.close();
-                o = new JSONObject(sb.toString());
+            JSONObject o = readCfgFile("config.json");
+            if (o == null) {
+                // 文件坏了/是空的：拿内存里的配置当底子，别把其他键全弄丢
+                o = (cfg != null && cfg.length() > 0) ? cfg : new JSONObject();
             }
             o.put(key, val);
-            FileOutputStream out = new FileOutputStream(f);
-            out.write(o.toString(2).getBytes(StandardCharsets.UTF_8));
-            out.close();
+            if (!writeCfgFile("config.json", o)) throw new Exception("写入失败");
             cfg = o;
-            cfgMtime = f.lastModified();
+            cfgMtime = new File(getFilesDir(), "config.json").lastModified();
             return true;
         } catch (Exception e) {
             Log.w(TAG, "saveCfg failed, fallback to alarm_vol.txt: " + e.getMessage());
             return saveVolFile(val);
+        }
+    }
+
+    /**
+     * 先写临时文件再改名：直接 FileOutputStream 打开原文件会先把它截成 0 字节，
+     * 写到一半要是抛了异常，config.json 就空了（2026-12-03 就这么坏过一次）。
+     */
+    boolean writeCfgFile(String name, JSONObject o) {
+        File f = new File(getFilesDir(), name);
+        File tmp = new File(getFilesDir(), name + ".tmp");
+        try {
+            FileOutputStream out = new FileOutputStream(tmp);
+            out.write(o.toString(2).getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            out.close();
+            if (!tmp.renameTo(f)) {
+                // rename 不行（属主不对等）就退回直接写，至少别把配置丢了
+                FileInputStream in = new FileInputStream(tmp);
+                FileOutputStream out2 = new FileOutputStream(f);
+                byte[] buf = new byte[8192]; int n;
+                while ((n = in.read(buf)) > 0) out2.write(buf, 0, n);
+                out2.flush(); out2.close(); in.close();
+                tmp.delete();
+            }
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "writeCfg " + name + " failed: " + e.getMessage());
+            tmp.delete();
+            return false;
         }
     }
 
@@ -1232,13 +1283,13 @@ public class AssistantService extends Service {
     // ---------------- 电影点播 ----------------
 
     /** 影视搜索服务地址，可在 config.json 的 movie_service 里改 */
-    String movieService() { return cfg("movie_service", "http://192.168.2.200:8897"); }
+    String movieService() { return cfg("movie_service", "http://192.168.2.221:8897"); }
 
     /**
      * 服务地址的静态出口：短剧换季时 TvActivity 要自己再去问一次服务，
      * 它拿不到 Service 实例，只能读这里（点播流程开始时已经写过一次）。
      */
-    static volatile String serviceBase = "http://192.168.2.200:8897";
+    static volatile String serviceBase = "http://192.168.2.221:8897";
 
     static String movieServiceStatic() { return serviceBase; }
 
@@ -1420,7 +1471,9 @@ public class AssistantService extends Service {
         // 电影还是电视剧：说了「第N集」的肯定是剧集，否则问大模型（问不出来给 -1，
         // 服务端退回按分享里的文件猜）。剧集会整套转存，换集才不用再等一次转存。
         int isSeries = wantEp > 0 ? 1 : llmIsSeries(kw);
-        Log.i(TAG, "series=" + isSeries + " (" + kw + ")");
+        // 大模型顺手给的别名（英文名/港台译名），网盘分享里文件名常是这些
+        String aliases = wantEp > 0 ? "" : llmAliases;
+        Log.i(TAG, "series=" + isSeries + " (" + kw + ")" + (aliases.length() > 0 ? " alias=" + aliases : ""));
 
         // 明确说 YouTube/油管 才走这条：YouTube 上没有院线片，搜「沙丘2」只会
         // 拿到预告和影评，播了就是坑，所以不做默认兜底。
@@ -1430,7 +1483,7 @@ public class AssistantService extends Service {
         if (wantQuark && playQuarkApp(kw)) return;
         // 百度网盘同理：电视上装了 App 就直接让 App 播。服务端负责「搜片 → 转存到
         // /年/月/日 → adb 点开」，走的还是同一个号，所以转存过去立刻就能看见。
-        if (wantBaidu && playBaiduApp(kw, wantEp, isSeries)) return;
+        if (wantBaidu && playBaiduApp(kw, wantEp, isSeries, false, aliases)) return;
         // 2026-12-03 起**电影默认走百度网盘 App**：采集站的 m3u8 在这台 1GB 内存的
         // 机器上实在带不动（每片一次 TLS 握手、源站还经常 502），实测黑屏转圈，
         // 用户决定放弃。想改回采集站在 config.json 里设 movie_default=cm。
@@ -1438,7 +1491,7 @@ public class AssistantService extends Service {
                 && "baidu_app".equals(cfg("movie_default", "baidu_app"))
                 && "1".equals(cfg("baidu_app", "1"));
         if (baiduDefault) {
-            if (playBaiduApp(kw, wantEp, isSeries)) return;
+            if (playBaiduApp(kw, wantEp, isSeries, false, aliases)) return;
             // 网盘 App 这条链路没播出来（没搜到 / 电视正忙 / 服务没响应）：不退回 m3u8，
             // 把原因说清楚，让用户决定换一部还是等会儿再说一次。
             Log.i(TAG, "baidu_app default path failed: " + kw + " | " + bdappFail);
@@ -1632,7 +1685,12 @@ public class AssistantService extends Service {
      *              不是网盘，就只能强停重启、从根目录一层层点回去（40 秒起）。
      *              不弹它，网盘停在原地，服务端按一次返回回列表直接点下一集。
      */
-    boolean playBaiduApp(String kw, int ep, int series, boolean quick) {
+    boolean playBaiduApp(String kw, int ep, int series, boolean quick) { return playBaiduApp(kw, ep, series, quick, ""); }
+
+    /**
+     * @param aliases 大模型给的别名（逗号分隔），服务端拿它去对分享里的文件名
+     */
+    boolean playBaiduApp(String kw, int ep, int series, boolean quick, String aliases) {
         bdappFail = "";
         if (!"1".equals(cfg("baidu_app", "1"))) { bdappFail = "百度网盘播放已关闭。"; return false; }
         try {
@@ -1646,7 +1704,8 @@ public class AssistantService extends Service {
 
             String url = movieService() + "/bdapp/play?wd=" + URLEncoder.encode(kw, "UTF-8")
                     + "&ep=" + ep + (series >= 0 ? "&series=" + series : "")
-                    + (quick ? "&quick=1" : "");
+                    + (quick ? "&quick=1" : "")
+                    + (aliases != null && aliases.length() > 0 ? "&alias=" + URLEncoder.encode(aliases, "UTF-8") : "");
             String body = httpBody(url, 8192, 180000);
             if (body == null) { bdappFail = "电影服务没响应，稍后再试。"; Log.i(TAG, "bdapp: 服务端没响应"); return false; }
             JSONObject j = new JSONObject(body);
@@ -3961,7 +4020,8 @@ public class AssistantService extends Service {
         try {
             String sys = "你是影视点播的片名抽取器：从用户的一句话里取出他想看的那部片子或剧的名字。"
                     + "规则：只输出片名本身；不要书名号、引号、句末标点；"
-                    + "不要「这部电影」「那部片」这类指代后缀；不要解释、不要加字。"
+                    + "不要「这部电影」「那部片」这类指代后缀；不要解释、不要加字；"
+                    + "续集编号写成阿拉伯数字（战狼二 → 战狼2）。"
                     + "如果话里没有具体片名（例如只说「我想看电影」），输出空。";
             String r = askLLMOnce(sys, text, 24);
             if (r == null) return "";
@@ -4018,15 +4078,40 @@ public class AssistantService extends Service {
         }
     }
 
+    /** llmIsSeries 顺手问出来的别名（英文名 / 港台译名 / 简称），逗号分隔；给服务端对文件名用 */
+    volatile String llmAliases = "";
+
     int llmIsSeriesBlocking(String title) {
+        llmAliases = "";
         try {
+            // 一次问两件事：「剧集/电影」+ 别名。网盘分享里文件名常是英文名或改过字
+            // （Wolf Warrior / 我不是Y神），服务端拿别名去对文件名才对得上。
             String sys = "判断一个片名是电视剧/剧集（含动画番剧、系列纪录片）还是单部电影。"
-                    + "只回答两个字之一：剧集 或者 电影。不要解释。";
-            String r = askLLMOnce(sys, "《" + title + "》", 6);
+                    + "回答一行，格式：剧集|别名1,别名2  或  电影|别名1,别名2。"
+                    + "别名是这部片的其他常见叫法（英文名、港台译名、简称），最多 3 个，没有就留空。"
+                    + "不要解释。";
+            String r = askLLMOnce(sys, "《" + title + "》", 40);
             if (r == null) return -1;
             r = r.trim();
-            if (r.contains("剧")) return 1;
-            if (r.contains("电影")) return 0;
+            int bar = r.indexOf('|');
+            if (bar < 0) bar = r.indexOf('｜');
+            String head = (bar >= 0 ? r.substring(0, bar) : r).trim();
+            if (bar >= 0) {
+                String a = r.substring(bar + 1).trim();
+                // 只留像别名的片段：不含空格以外的标点、长度 1~40、不是片名本身
+                StringBuilder sb = new StringBuilder();
+                for (String p : a.split("[,，、;；]")) {
+                    p = p.replace("《", "").replace("》", "").replace("\"", "").trim();
+                    if (p.length() == 0 || p.length() > 40 || p.equals(title) || p.contains("无")
+                            || p.contains("没有") || p.equalsIgnoreCase("null")) continue;
+                    if (sb.length() > 0) sb.append(',');
+                    sb.append(p);
+                    if (sb.toString().split(",").length >= 3) break;
+                }
+                llmAliases = sb.toString();
+            }
+            if (head.contains("剧") || head.contains("剧集") || head.contains("电视")) return 1;
+            if (head.contains("电影")) return 0;
             Log.i(TAG, "llm series unclear: " + r);
             return -1;
         } catch (Exception e) {
