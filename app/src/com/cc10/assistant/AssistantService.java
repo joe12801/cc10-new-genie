@@ -85,6 +85,7 @@ public class AssistantService extends Service {
         wakeSoundId = wakePool.load(getFilesDir() + "/wake.wav", 1);
         startLogcatReader();
         startMuteLoop();
+        startVolumeKeys();
     }
 
     void playWake() {
@@ -165,8 +166,17 @@ public class AssistantService extends Service {
      * setStreamMute 已废弃且调用会刷 W 级日志，因此只在首次启动时清一次，
      * 之后靠「音量不为 0」来保证 Muted 标记不会被重新置上。
      */
-    /** 视频期间用的音量：跟随用户设定，但至少 50，否则视频等于没声 */
-    int videoVol() { return Math.max(alarmVol, 50); }
+    /**
+     * 按下音量键后的一小段窗口：让 MUSIC 停在真实音量上，
+     * 这样系统那个音量条显示的是 30 而不是被我们压成的 0。
+     * 窗口一过（900ms）照旧压回静音，精灵的播报照样漏不出来。
+     */
+    static volatile long volKeyGraceUntil = 0;
+    /** 已经把这组流放开过（只在 锁→解锁 的那一次写音量，之后放手让用户调） */
+    static volatile boolean soundUnlocked = false;
+
+    /** 视频期间用的音量：跟随用户设定，只留一个很低的保底，避免「有画面没声」 */
+    int videoVol() { return Math.max(alarmVol, 15); }
 
     void silenceStreams() {
         /*
@@ -198,21 +208,26 @@ public class AssistantService extends Service {
              * 2026-12-01 实测：MT8167 把 STREAM_MUSIC 的扬声器音量挂在 TTS 那一组上 ——
              * 只放开 MUSIC、把 TTS 留在 0 时，setStreamVolume(MUSIC, 50) 读回来仍然是 0
              * （settings 里 volume_music_speaker 也一直是 0），nPlayer 照样没声音。
-             * 所以这里必须把 KEEP_UNMUTED 整组拉到 videoVol()，没得挑。
+             * 所以这里必须把 KEEP_UNMUTED 整组拉起来，没得挑。
              *
-             * 另外解锁期间 getStreamVolume() 读回来的值并不可信（读 0 写 50 会无限重写），
-             * 这里不比对、直接写，但降到每秒一次 —— 否则 120ms 的节奏会把 audio 日志刷爆，
-             * 连带把 logcat 里我们自己的日志挤掉。
+             * 只在**刚进入解锁**的那一刻写一次：以前是每秒重写一遍，结果用户按音量键、
+             * 说「声音大一点」调好的值，一秒内又被这次的 videoVol() 盖回去 ——
+             * 表现就是「看片时音量怎么都调不动」。
              */
-            if (now - lastUnlockApply < 1000) return;
-            lastUnlockApply = now;
+            if (soundUnlocked) return;
+            soundUnlocked = true;
             int v = videoVol();
             for (int s : KEEP_UNMUTED) {
                 try { am.setStreamVolume(s, v, 0); } catch (Exception ignored) {}
             }
             return;
         }
+        soundUnlocked = false;
         for (int s : KEEP_UNMUTED) {
+            // 刚按过音量键：MUSIC/TTS 先留一会儿，让系统的音量条显示真实值。
+            // 这两条流在 MT8167 上是绑在一起的，只放 MUSIC 不放开 TTS 时
+            // setStreamVolume(MUSIC, N) 读回来仍是 0，条上永远显示 0。
+            if ((s == AudioManager.STREAM_MUSIC || s == STREAM_TTS) && now < volKeyGraceUntil) continue;
             try {
                 if (am.getStreamVolume(s) != SILENT_VOL) am.setStreamVolume(s, SILENT_VOL, 0);
             } catch (Exception ignored) {}
@@ -230,6 +245,96 @@ public class AssistantService extends Service {
         if (audioApplied) return;
         audioApplied = true;
         applyAudio();
+    }
+
+    /**
+     * 实体音量键。
+     *
+     * 为什么要绕过系统自己读按键：后台播放时没有 Activity，音量键改的是
+     * STREAM_MUSIC，而这条流被静音循环按着压 0（封精灵播报）。表现就是
+     * 「按音量键，音量条跳一下就归零，声音一点没变」——精灵那边收到键事件
+     * 写了个值（日志里 flags=0x1 的 setStreamVolume），120ms 后又被我们压回去。
+     *
+     * event0 是 mtk-pmic-keys（机身，只有音量减），event1 是 ali-kpd（遥控器，加减都有）。
+     *
+     * 这里直接 cat 设备节点读**二进制** input_event，而不是 getevent -l：
+     * 这台机器的 getevent 是 toybox 版，只认一个 device 参数（给两个就打印 Usage），
+     * 而且写管道时是全缓冲，4KB 才 flush 一次 —— 按键一小时都读不到一行。
+     * cat 走 read/write 原样搬字节，没有缓冲，问题全消。
+     *
+     * 看电影/夸克 App 时不接管：那些场景 MUSIC 是解锁的，系统自己调得动，
+     * 我们再插一脚会打架。
+     */
+    static final int KEY_VOLUMEUP = 115;
+    static final int KEY_VOLUMEDOWN = 114;
+    static volatile long lastVolKeyAt = 0;
+
+    void startVolumeKeys() {
+        watchInput("/dev/input/event0");
+        watchInput("/dev/input/event1");
+    }
+
+    void watchInput(final String dev) {
+        Thread t = new Thread(new Runnable() { public void run() {
+            final String tag = dev.substring(dev.lastIndexOf('/') + 1);
+            while (true) {
+                try {
+                    // 绝对路径 + 显式 PATH：app 进程的环境跟 shell 不一样，偶发"找不到命令"
+                    java.lang.Process p = Runtime.getRuntime().exec(new String[]{"su", "-c",
+                            "PATH=/system/bin:/system/xbin:/sbin exec /system/bin/cat " + dev});
+                    java.io.DataInputStream in = new java.io.DataInputStream(p.getInputStream());
+                    byte[] b = new byte[16];      // 32 位 Android：input_event 是 16 字节
+                    while (true) {
+                        in.readFully(b);
+                        int type = (b[8] & 0xff) | ((b[9] & 0xff) << 8);
+                        if (type != 1) continue;                    // 只要 EV_KEY
+                        int code = (b[10] & 0xff) | ((b[11] & 0xff) << 8);
+                        if (code != KEY_VOLUMEUP && code != KEY_VOLUMEDOWN) continue;
+                        int value = (b[12] & 0xff) | ((b[13] & 0xff) << 8)
+                                | ((b[14] & 0xff) << 16) | ((b[15] & 0xff) << 24);
+                        if (value != 1 && value != 2) continue;     // 只认按下/连发，抬起丢掉
+                        long now = System.currentTimeMillis();
+                        // 单击一档 10；长按连发（value=2）改成 200ms 一小步 5，
+                        // 否则按住一秒就能从 13 冲到 100，手上完全没法停。
+                        int step = (value == 2) ? 5 : 10;
+                        synchronized (AssistantService.class) {
+                            if (now - lastVolKeyAt < (value == 2 ? 200 : 120)) continue;
+                            lastVolKeyAt = now;
+                        }
+                        onVolumeKey(code == KEY_VOLUMEUP ? step : -step);
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "volkey " + tag + ": " + e.getMessage());
+                }
+                // cat 挂了（进程被杀/权限收回）就等几秒再来
+                try { Thread.sleep(5000); } catch (Exception ignored) {}
+            }
+        }});
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** 媒体流是解锁状态：电影、nPlayer、夸克 App 自己出声 */
+    boolean movieAudioActive() {
+        long now = System.currentTimeMillis();
+        return now < musicUnlockUntil || TvActivity.isMoviePlaying() || now < quarkAppUntil;
+    }
+
+    void onVolumeKey(int delta) {
+        if (movieAudioActive()) return;   // 交给系统，那边 MUSIC 是通的
+        int v = clampVol(alarmVol + delta);
+        if (v != alarmVol) {
+            alarmVol = v;
+            saveCfg("alarm_volume", String.valueOf(v));
+            saveVolFile(String.valueOf(v));
+        }
+        try { am.setStreamVolume(AudioManager.STREAM_ALARM, v, 0); } catch (Exception ignored) {}
+        // 让音量条显示真实值：MUSIC/TTS 是一组，要一起写才读得回来。
+        // 900ms 后静音循环会把它们压回去，精灵的播报照旧不漏。
+        try { am.setStreamVolume(AudioManager.STREAM_MUSIC, v, 0); } catch (Exception ignored) {}
+        try { am.setStreamVolume(STREAM_TTS, v, 0); } catch (Exception ignored) {}
+        volKeyGraceUntil = System.currentTimeMillis() + 900;
+        Log.i(TAG, "volkey " + delta + " -> " + v);
     }
 
     void startMuteLoop() {
@@ -2772,13 +2877,17 @@ public class AssistantService extends Service {
         // 疑问句不问音量（如「声音为什么会变小」）
         if (t.contains("为什么") || t.contains("怎么") || t.contains("是不是")) return false;
         // 点歌场景不拦（如「播放声音大一点的歌」）
-        if (t.contains("歌") || t.contains("播放") || t.contains("听歌")) return false;
+        if (t.contains("歌")) return false;
         if (t.contains("好听") || t.contains("声音好听")) return false;
+        boolean volWord = t.contains("音量") || t.contains("分贝") || t.contains("声音")
+                || t.contains("响度") || t.contains("声");
+        // 「播放」只在没有音量词时才算点播。以前一刀切排除，导致放着音乐说
+        // 「播放声音大一点」被丢给大模型，一句空话什么都没变。
+        if (!volWord && t.contains("播放")) return false;
         if (t.contains("音量") || t.contains("分贝")) return true;
-        boolean sound = t.contains("声音") || t.contains("声") || t.contains("响度");
         boolean dir = t.contains("大") || t.contains("小") || t.contains("高") || t.contains("低")
                 || t.contains("响") || t.contains("轻") || t.contains("减") || t.contains("加");
-        if (sound && dir) return true;
+        if (volWord && dir) return true;
         // 放歌/看电视时常见的省略说法：「大一点」「小点声」「小声点」
         if (t.length() <= 4 && (t.contains("大") || t.contains("小"))) return true;
         return t.contains("太吵") || t.contains("有点吵") || t.contains("吵死");
@@ -2798,9 +2907,14 @@ public class AssistantService extends Service {
 
     void setAlarmVol(int v) {
         v = clampVol(v);
-        if (v == alarmVol) { say("音量" + v); return; }
+        boolean same = (v == alarmVol);
         alarmVol = v;
         try { am.setStreamVolume(AudioManager.STREAM_ALARM, v, 0); } catch (Exception e) { Log.e(TAG, "setVol", e); }
+        // 看片/夸克 App 时声音走 MUSIC，那条流是解锁的，要一起改，否则语音调了没反应
+        if (movieAudioActive()) {
+            try { am.setStreamVolume(AudioManager.STREAM_MUSIC, v, 0); } catch (Exception ignored) {}
+        }
+        if (same) { say("音量" + v); return; }
         // 两处都写：config.json 给用户看，alarm_vol.txt 保证即使 config.json 写不进去也不丢
         saveCfg("alarm_volume", String.valueOf(v));
         saveVolFile(String.valueOf(v));
