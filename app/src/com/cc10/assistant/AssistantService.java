@@ -1052,6 +1052,109 @@ public class AssistantService extends Service {
         } catch (Exception e) { Log.w(TAG, "kill " + pkg + " failed: " + e.getMessage()); }
     }
 
+    // ==================== 截断精灵自己的音乐（酷狗曲库） ====================
+    /*
+     * 2026-12-03 用户：「我叫天猫精灵，打开红果短剧，结果也触发 kugou 音乐播放了」。
+     *
+     * 云端把「红果短剧」既派给了我们（开 App），又当成歌名派给了精灵自带的音乐技能，
+     * 于是红果在加载的同时，精灵的 MusicService 在后台用酷狗曲库放歌。更糟的是
+     * siliconStreams 按「前台是不是白名单视频 App」整体放开 STREAM_MUSIC：红果一开播，
+     * 音量一放开，精灵那首歌就跟着一起响出来 —— 用户听到的就是「打开短剧却在放歌」。
+     *
+     * 用户明确不许 force-stop 精灵（「停上之后没法识别了」），所以只针对这一个 Service：
+     * 先 am stop-service，两次都停不掉才杀掉放歌所在的 :business 进程。
+     * 语音识别在 main / :core 进程里，杀 :business 不影响唤醒和识别，进程精灵自己会拉回来。
+     */
+    static final String GENIE_PKG = "com.alibaba.ailabs.genie.smartapp";
+    static final String GENIE_MUSIC_SVC =
+            GENIE_PKG + "/com.alibaba.ailabs.genie.musicplayer.service.MusicService";
+
+    /** dumpsys media_session 里精灵音乐会话的段（给 genieMusicState/Pid 共用） */
+    String genieMusicSection() {
+        String out;
+        try { out = sh("dumpsys media_session"); } catch (Throwable t) { return ""; }
+        if (out == null || out.length() == 0) return "";
+        String[] lines = out.split("\n");
+        for (int i = 0; i < lines.length; i++) {
+            if (!lines[i].contains("MusicService " + GENIE_PKG)) continue;
+            StringBuilder sb = new StringBuilder();
+            for (int j = i; j < lines.length && j < i + 30; j++) {
+                if (j > i && lines[j].contains("MusicService " + GENIE_PKG)) break;
+                sb.append(lines[j]).append('\n');
+            }
+            return sb.toString();
+        }
+        return "";
+    }
+
+    /** 播放状态：3/6/7/8 算在放；没有会话或读不到给 -1 */
+    int genieMusicState() {
+        String sec = genieMusicSection();
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("state=PlaybackState \\{state=(\\d+)").matcher(sec);
+        return m.find() ? Integer.parseInt(m.group(1)) : -1;
+    }
+
+    boolean genieMusicPlaying() {
+        int st = genieMusicState();
+        return st == 3 || st == 6 || st == 7 || st == 8;
+    }
+
+    /** 放歌那个进程的 pid（dumpsys 里的 ownerPid） */
+    String genieMusicPid() {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("ownerPid=(\\d+)").matcher(genieMusicSection());
+        return m.find() ? m.group(1) : "";
+    }
+
+    /** 关掉精灵正在放的那首歌（不动精灵的语音） */
+    void cutGenieMusic(final String why) {
+        new Thread(new Runnable() { public void run() {
+            try {
+                for (int i = 0; i < 2; i++) {
+                    sh("am stop-service -n " + GENIE_MUSIC_SVC);
+                    nap(1200);
+                    if (!genieMusicPlaying()) {
+                        Log.i(TAG, "genie music cut by stop-service (" + why + ")");
+                        return;
+                    }
+                }
+                String pid = genieMusicPid();
+                if (pid.length() > 0) {
+                    sh("kill -9 " + pid);
+                    nap(800);
+                    Log.w(TAG, "genie music cut by kill pid=" + pid
+                            + " playing=" + genieMusicPlaying() + " (" + why + ")");
+                } else {
+                    Log.w(TAG, "genie music still playing, no pid (" + why + ")");
+                }
+            } catch (Throwable ignored) {}
+        }}).start();
+    }
+
+    /**
+     * 开 App 之后的十来秒里盯一下精灵音乐：一响就掐掉。
+     * 只在 handleAppOpen 里调用 —— 用户真是点歌时走的是 handleMusic，不经过这里。
+     *
+     * 先用 am.isMusicActive() 做便宜的前置过滤（不用 su、不 dump），
+     * 没声音就跳过，免得在这颗 MT8167 上白 fork 一堆 dumpsys。
+     */
+    void watchGenieMusic(final String label) {
+        new Thread(new Runnable() { public void run() {
+            long end = System.currentTimeMillis() + 10000;
+            while (System.currentTimeMillis() < end) {
+                nap(1000);
+                try {
+                    if (!am.isMusicActive()) continue;
+                    if (!genieMusicPlaying()) continue;
+                    Log.w(TAG, "genie music started while opening " + label + " -> cut");
+                    cutGenieMusic(label);
+                    return;
+                } catch (Throwable ignored) {}
+            }
+        }}).start();
+    }
+
     void startLogcatReader() {
         Thread t = new Thread(new Runnable() { public void run() {
             // lastSession 提到外层：logcat 进程重启后不会重复处理同一 session
@@ -2382,6 +2485,9 @@ public class AssistantService extends Service {
             sh("su -c am start -n " + target);
         }
         final String fl = label;
+        // 云端常把「打开红果短剧」同时当成点歌派给精灵自己的音乐技能：
+        // 我们开了 App，它却在后台放酷狗的歌。开完 App 盯十秒，一响就掐掉。
+        watchGenieMusic(fl);
         new Thread(new Runnable() { public void run() {
             try { Thread.sleep(2500); } catch (Exception ignored) {}
             fgAt = 0;                            // 这份缓存是开 App 之前的，作废
