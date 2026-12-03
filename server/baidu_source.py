@@ -517,6 +517,54 @@ def _sweep_junk(dest, base):
 _CN_DIGIT = {"零": "0", "一": "1", "二": "2", "两": "2", "三": "3", "四": "4",
              "五": "5", "六": "6", "七": "7", "八": "8", "九": "9",
              "Ⅰ": "1", "Ⅱ": "2", "Ⅲ": "3", "Ⅳ": "4", "Ⅴ": "5", "Ⅵ": "6"}
+_DIGIT_CN = {"1": "一", "2": "二", "3": "三", "4": "四", "5": "五",
+             "6": "六", "7": "七", "8": "八", "9": "九"}
+
+
+def _query_variants(title):
+    """
+    搜片时的**查询词**变体：中文数字续集号 ↔ 阿拉伯数字。
+
+    用户说的是「长津湖二」，聚合接口只认「长津湖2」—— 实测 2026-12-03：
+    「长津湖二」0 条候选，「长津湖2」能搜到《长津湖之水门桥》。
+    匹配那一层 `_norm()` 早就把两种写法归一了，漏的是**拿去搜索的那个词**，
+    所以这里单独补：搜不到就换一种数字写法再搜。
+    反过来也补（「长津湖2」→「长津湖二 / 长津湖第二部」），有些分享就这么写。
+
+    只动**结尾**的数字：「三国演义」的「三」是片名的一部分，不能变成「3国演义」。
+    """
+    t = (title or "").strip()
+    out = []
+
+    def add(s):
+        s = (s or "").strip()
+        if s and s != t and s not in out:
+            out.append(s)
+
+    if not t:
+        return out
+    # 「长津湖第二部 / 第二季」→「长津湖2 / 长津湖第2部」
+    m = re.search(r"第\s*([一二三四五六七八九两ⅡⅢⅣⅤⅥ\d])\s*[部季]$", t)
+    if m:
+        d = _CN_DIGIT.get(m.group(1), m.group(1))
+        base = t[:m.start()].strip()
+        add(base + d)
+        add(base + "第" + d + "部")
+    # 「长津湖二 / 长津湖Ⅱ」→「长津湖2」
+    # 不含「一」：「天下第一」的「一」不是续集编号；base 也不能以「第」或数字结尾
+    # （「一九四二」的「二」是年份的一部分）。
+    m = re.search(r"([二三四五六七八九两ⅡⅢⅣⅤⅥ])$", t)
+    if m:
+        base = t[:m.start()]
+        if len(base) >= 2 and not re.search(r"[零一二三四五六七八九十百千万第]$", base):
+            add(base + _CN_DIGIT[m.group(1)])
+    # 「长津湖2」→「长津湖二 / 长津湖第二部」
+    m = re.search(r"([1-9])$", t)
+    if m:
+        cn = _DIGIT_CN[m.group(1)]
+        add(t[:-1] + cn)
+        add(t[:-1] + "第" + cn + "部")
+    return out
 
 
 def _norm(s):
@@ -1508,8 +1556,14 @@ def search(title, year=None, limit=1, max_probe=4, host="", ep=0, series=None, l
     while len(out) < limit and probed < max_probe:
         if not cands and not fetched:
             fetched = True
-            # 先按片名搜聚合接口；一条候选都没有再拿别名（英文名/另一种数字写法）搜一次
-            for term in [title] + [a for a in (aliases or []) if a and a != title]:
+            # 先按片名搜聚合接口；一条候选都没有再换数字写法（长津湖二 -> 长津湖2），
+            # 再拿别名（英文名/正式续集名）搜一次
+            qterms = []
+            for term in [title] + _query_variants(title) + list(aliases or []):
+                if term and term not in qterms:
+                    qterms.append(term)
+            got = []
+            for term in qterms:
                 try:
                     got = candidates(term)
                 except Exception as e:
@@ -1579,7 +1633,11 @@ def probe(title, aliases=None, limit=6):
     """
     res = []
     seen = set()
-    for term in [title] + [a for a in (aliases or []) if a and a != title]:
+    qterms = []
+    for term in [title] + _query_variants(title) + list(aliases or []):
+        if term and term not in qterms:
+            qterms.append(term)
+    for term in qterms:
         for c in candidates(term):
             if c["sid"] in seen:
                 continue

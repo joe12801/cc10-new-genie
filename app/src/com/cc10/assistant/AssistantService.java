@@ -1694,6 +1694,8 @@ public class AssistantService extends Service {
      */
     boolean playBaiduApp(String kw, int ep, int series, boolean quick, String aliases) {
         bdappFail = "";
+        // 「长津湖二」→「长津湖2」：服务端搜分享用的是这个词，中文数字搜不到（见 normalizeSequel）
+        kw = normalizeSequel(kw);
         if (!"1".equals(cfg("baidu_app", "1"))) { bdappFail = "百度网盘播放已关闭。"; return false; }
         try {
             if (!quick) {
@@ -4076,6 +4078,41 @@ public class AssistantService extends Service {
     static final java.util.concurrent.ExecutorService llmExec =
             java.util.concurrent.Executors.newSingleThreadExecutor();
 
+    /**
+     * 「长津湖二 / 长津湖第二部 / 长津湖Ⅱ」→「长津湖2」。
+     *
+     * 用户 2026-12-03：「我要看长津湖二，这个二字要改成 2 才能搜出长津湖2」。
+     * 大模型多数时候会自己转，但不是每次都转，这里再兜一层（幂等）。
+     * 只动**结尾**的中文/罗马数字，且不含「一」：「三国演义」「天下第一」
+     * 里的字是片名本身，不能变成「3国演义」「天下第1」。
+     */
+    String normalizeSequel(String t) {
+        if (t == null) return "";
+        String s = t.trim();
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^(.*?)(?:第\\s*)?([二三四五六七八九两ⅡⅢⅣⅤⅥ])(?:\\s*[部季])?$").matcher(s);
+        if (!m.matches()) return s;
+        String base = m.group(1).trim();
+        if (base.length() < 2) return s;          // 「二」本身不是片名
+        // 「一九四二」这种年份片名：结尾的「二」是年份的一部分，不是续集编号
+        if (base.matches(".*[零一二三四五六七八九十百千万]$")) return s;
+        String d;
+        switch (m.group(2)) {
+            case "二": case "两": case "Ⅱ": d = "2"; break;
+            case "三": case "Ⅲ": d = "3"; break;
+            case "四": case "Ⅳ": d = "4"; break;
+            case "五": case "Ⅴ": d = "5"; break;
+            case "六": case "Ⅵ": d = "6"; break;
+            case "七": d = "7"; break;
+            case "八": d = "8"; break;
+            case "九": d = "9"; break;
+            default: return s;
+        }
+        String out = base + d;
+        if (!out.equals(s)) Log.i(TAG, "sequel normalized: " + s + " -> " + out);
+        return out;
+    }
+
     String llmExtractTitleBlocking(String text) {
         try {
             String sys = "你是影视点播的片名抽取器：从用户的一句话里取出他想看的那部片子或剧的名字。"
@@ -4101,6 +4138,7 @@ public class AssistantService extends Service {
             }
             if (r.length() == 0 || r.length() > 20) { Log.i(TAG, "llm title empty (no title in speech)"); return ""; }
             if (r.contains("没有") || r.contains("无法") || r.contains("抱歉") || r.contains("不知")) return "";
+            r = normalizeSequel(r);
             Log.i(TAG, "llm title: " + r);
             return r;
         } catch (Exception e) {
@@ -4149,6 +4187,9 @@ public class AssistantService extends Service {
             String sys = "判断一个片名是电视剧/剧集（含动画番剧、系列纪录片）还是单部电影。"
                     + "回答一行，格式：剧集|别名1,别名2  或  电影|别名1,别名2。"
                     + "别名是这部片的其他常见叫法（英文名、港台译名、简称），最多 3 个，没有就留空。"
+                    + "如果片名带续集编号（长津湖2、战狼二、流浪地球2），别名里必须写出这一部的"
+                    + "正式片名（长津湖2 → 长津湖之水门桥，战狼2 → 战狼2 不用重复），"
+                    + "因为网盘里的文件名常常用正式片名而不是编号。"
                     + "不要解释。";
             String r = askLLMOnce(sys, "《" + title + "》", 40);
             if (r == null) return -1;
