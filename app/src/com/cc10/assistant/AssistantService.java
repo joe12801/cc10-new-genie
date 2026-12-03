@@ -1768,6 +1768,34 @@ public class AssistantService extends Service {
     }
 
     /**
+     * 返回上一步：让服务端在网盘里按返回键退一层（播放页 → 文件列表，列表页 → 上一层
+     * 目录），**不关 App**。播到一半想回列表看一眼、或者想换一部再点，用这个；
+     * 「退出百度网盘」才是 force-stop。
+     */
+    boolean backBaiduUi() {
+        try {
+            String body = httpText(movieService() + "/bdapp/back", 2048, 25000);
+            Log.i(TAG, "bdapp back: " + body);
+            JSONObject j = new JSONObject(body == null ? "{}" : body);
+            if (!j.optBoolean("ok")) {
+                say(j.optString("msg", "退不回去了。"));
+                return true;
+            }
+            String at = j.optString("at");
+            if (at.length() > 0 && !at.matches("\\d+")) {
+                say("好，回到" + at + "了。");
+            } else {
+                say("好，退回上一层了。");
+            }
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "bdapp back failed", e);
+            say("退不回去，稍后再试。");
+            return true;
+        }
+    }
+
+    /**
      * 百度网盘换集（「下一集 / 上一集」）。
      *
      * 剧集是整套转存在同一个目录里的，换集不用再转存：服务端在网盘里找到
@@ -1856,11 +1884,17 @@ public class AssistantService extends Service {
     boolean genericAppControl(String t) {
         if (t == null || t.length() > 10) return false;
         boolean exitWord = t.contains("退出") || t.contains("关掉") || t.contains("关闭") || t.contains("不看了");
+        // 返回上一步（别的 App：按一次返回键，不关进程）——网盘有专用逻辑，走不到这里
+        boolean backWord = (t.contains("返回") || t.contains("退回") || t.contains("退一步")
+                || t.contains("退一层") || t.contains("上一页") || t.contains("上一级")
+                || t.contains("回到列表") || t.contains("退出播放"))
+                && !t.contains("桌面") && !t.contains("首页") && !t.contains("主页");
+        if (backWord) exitWord = false;
         boolean pause = t.contains("暂停") || t.contains("暂时") || t.contains("停一下") || t.equals("停");
         boolean resume = !pause && (t.contains("继续") || t.contains("接着") || t.contains("恢复"));
         boolean ff = t.contains("快进") || t.contains("前进") || t.contains("下一段");
         boolean rw = t.contains("快退") || t.contains("后退") || t.contains("上一段");
-        if (!(exitWord || pause || resume || ff || rw)) return false;
+        if (!(exitWord || backWord || pause || resume || ff || rw)) return false;
         if (t.contains("音量") || t.contains("声音") || t.contains("电视") || t.contains("蓝牙")
                 || t.contains("网络") || t.contains("音乐")) return false;
 
@@ -1880,6 +1914,13 @@ public class AssistantService extends Service {
             CharSequence l = getPackageManager().getApplicationLabel(ai);
             if (l != null && l.length() > 0) label = l.toString();
         } catch (Exception ignored) {}
+
+        if (backWord) {
+            Log.i(TAG, "app back by voice: " + pkg);
+            sh("su -c input keyevent 4");
+            say("好，退回上一层了。");
+            return true;
+        }
 
         if (exitWord) {
             Log.i(TAG, "app exit by voice: " + pkg + (system ? " (back)" : " (force-stop)"));
@@ -1909,6 +1950,18 @@ public class AssistantService extends Service {
         long now = System.currentTimeMillis();
         if (t.length() > 10) return false;      // 长句是别的意图，别抢
         boolean exitWord = t.contains("退出") || t.contains("关掉") || t.contains("关闭") || t.contains("不看了");
+        /*
+         * 返回上一步（2026-12-03 用户：「我正在播余欢水，想返回百度网盘里面，不是
+         * 退出百度网盘」）。以前只有「退出」，一退就是 force-stop，播到一半想回
+         * 列表看一眼再点下一集就没路走。这里只按返回键退一层，App 留着。
+         * 「退出播放」也归到这里：它带着「退出」两个字，但用户要的是回列表。
+         * 「返回桌面 / 首页」不算 —— 那是回桌面，不是退一层。
+         */
+        boolean backWord = (t.contains("返回") || t.contains("退回") || t.contains("退一步")
+                || t.contains("退一层") || t.contains("上一页") || t.contains("上一级")
+                || t.contains("回到列表") || t.contains("回到文件夹") || t.contains("退出播放"))
+                && !t.contains("桌面") && !t.contains("首页") && !t.contains("主页");
+        if (backWord) exitWord = false;
         boolean nextEp = t.contains("下一集") || t.contains("下集") || t.contains("下一期");
         boolean prevEp = !nextEp && (t.contains("上一集") || t.contains("上集") || t.contains("上一期"));
         /*
@@ -1921,13 +1974,18 @@ public class AssistantService extends Service {
          * 平时不多花那次 UsageStats 查询。
          */
         boolean inBd = false;
-        if (exitWord || nextEp || prevEp) {
+        if (exitWord || backWord || nextEp || prevEp) {
             String fg = foregroundPkg();
             inBd = fg != null && fg.startsWith("com.baidu.netdisk");
         }
         // 换集：网盘 App 在前台，或者刚用它点过播（比如按 HOME 退到桌面后说「下一集」）
         if ((nextEp || prevEp) && (inBd || (bdAppTitle.length() > 0 && now < bdAppUntil))) {
             return switchBaiduEpisode(nextEp);
+        }
+        // 返回上一步：网盘在前台才接（在桌面上说「返回」没有意义）
+        if (backWord && inBd) {
+            Log.i(TAG, "bdapp back by voice: " + t);
+            return backBaiduUi();
         }
         if (!inBd && (now > quarkAppUntil || now - quarkAppSeen > 5 * 60 * 1000L)) return false;
 

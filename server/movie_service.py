@@ -1011,6 +1011,16 @@ class H(BaseHTTPRequestHandler):
                 self._json(baidu_app.exit_app(home=("home" in q)))
                 return
 
+            # 返回上一步：只按返回键（播放页 -> 文件列表，列表页 -> 上一层目录），
+            # 不关 App。和 /bdapp/exit 的区别就是「退一层」和「整个退出」
+            if u.path == "/bdapp/back":
+                try:
+                    n = int((q.get("n") or ["3"])[0] or 3)
+                except Exception:
+                    n = 3
+                self._json(baidu_app.back(n))
+                return
+
             # 音量：Android 的 setStreamVolume 在这台机器上是死的（返回成功但
             # 索引永远是 0），真正管事的是混音器上的功放增益 0..7。见 baidu_app.volume
             if u.path == "/bdapp/vol":

@@ -479,6 +479,18 @@ def _back(nodes=None):
     return None
 
 
+def _back_long():
+    """
+    长按返回键。
+
+    实测 2026-12-03：网盘**播放页**（VideoPlayerActivity）短按返回只收起控制条，
+    连按三次都还在播；**长按**返回才会真的退出播放器、回到文件列表（正好落在
+    刚才点播的那个目录、焦点还在刚播的那一集上）。
+    """
+    _adb("shell", "input keyevent --longpress 4")
+    return None
+
+
 def _in_player(nodes):
     """播放页特征：几乎全是图标，文字节点很少。"""
     return len(nodes) < 6
@@ -688,6 +700,80 @@ def exit_app(home=False):
         _stop_app()
     time.sleep(1.0)
     return {"ok": True, "home": bool(home), "focus": _focus()}
+
+
+def back(max_steps=3):
+    """
+    返回上一步：只按返回键，**不关 App**。
+
+    用户 2026-12-03：「我正在播余欢水，想返回百度网盘的文件夹，不是退出网盘」。
+    以前语音里只有「退出」，一退就是 force-stop，播到一半想回列表看一眼再点
+    下一集就没路走了。
+
+    两层行为（都是 2026-12-03 实测出来的）：
+    - 播放页（VideoPlayerActivity）：短按只收控制条，得**长按**才退出播放器、
+      回到刚才点播的那个目录。播放器里还开着「选集」面板时，先短按一下把面板
+      关掉再长按，免得长按被面板吃掉。
+    - 文件列表页：短按一次就上一层目录（03 -> 12）。
+    「我的文件」是根目录，在那按返回会直接 finish 掉 Activity，所以先看一眼，
+    已经在根就不按。
+    """
+    max_steps = max(1, min(4, int(max_steps or 3)))
+    focus = _focus()
+    time.sleep(0.8)
+
+    # ---- 播放页：短按收控制条 + 长按退播放器
+    if "VideoPlayerActivity" in focus:
+        _back()
+        time.sleep(1.2)
+        nodes = None
+        for _ in range(2):
+            _back_long()
+            time.sleep(3.0)
+            try:
+                nodes = ui()
+            except Exception:
+                nodes = None
+            if nodes is not None and _header(nodes):
+                break
+        at = _header(nodes) if nodes is not None else ""
+        if at:
+            return {"ok": True, "from": "player", "at": at, "focus": _focus()}
+        # 长按也没退出来：退回首页，别把用户困在播放页
+        try:
+            _adb("shell", "am start -n %s/com.baidu.netdisk.home.HomeActivity" % PKG)
+        except Exception:
+            pass
+        time.sleep(2.0)
+        return {"ok": True, "from": "player", "at": _header(ui()), "focus": _focus()}
+
+    # ---- 文件列表页：短按一层层往上
+    try:
+        nodes = ui()
+    except Exception:
+        nodes = None
+    if nodes is None or not _header(nodes):
+        return {"ok": False, "msg": "现在不在网盘的文件列表里"}
+    if _header(nodes) == "我的文件":
+        return {"ok": True, "from": "list", "steps": 0, "at": "我的文件",
+                "msg": "已经在最上面一层了", "focus": _focus()}
+    steps = 0
+    prev = _header(nodes)
+    at = prev
+    for _ in range(max_steps):
+        _back()
+        steps += 1
+        time.sleep(2.2)
+        try:
+            nodes = ui()
+        except Exception:
+            nodes = None
+        at = _header(nodes) if nodes is not None else ""
+        if at and at != prev:
+            break       # 已经退到上一层了（「上一步」只退一层）
+        if at == "我的文件":
+            break
+    return {"ok": True, "from": "list", "steps": steps, "at": at, "focus": _focus()}
 
 
 # ---------------------------------------------------------------- 音量
