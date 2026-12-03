@@ -5,6 +5,10 @@ ssh_run.py
 *.keystore
 *.jks
 
+# baidu runtime state (cookie 之外的运行期索引，别进仓库)
+server/bd_*.json
+server/baidu_cookie.txt
+
 # build artifacts
 app/build/
 *.apk

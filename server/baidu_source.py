@@ -624,6 +624,33 @@ def title_keys(title, aliases=None):
     return keys
 
 
+# 片名后面能跟的「不是片名」的成分：年份、全集、完整版这类版本词。
+# 只认这些，别的后缀（后传、续集、前传）都是**另一部**，不能当同一部复用。
+_VER_SUFFIX = re.compile(
+    r"^(?:(?:19|20)\d{2}(?:版|年度|年|版年度|年度版)?|全集|全\d{1,3}集|完整版|未删减版|"
+    r"国语版|粤语版|普通话版|高清版|超清版|蓝光版|修复版|电视剧|剧集|tv版)$")
+
+
+def _same_show(a, b):
+    """
+    两个名字是不是同一部片的不同写法：`西游记` vs `西游记1986版`。
+
+    2026-12-03 的重复转存就是这里漏了：先问「西游记」存了 17.2GB，后问
+    「西游记1986版」，按目录名精确匹配对不上 → 又搜到同一个分享 → 又存一份。
+    只放宽「片名 + 年份/版本词」这一种后缀；`西游记后传`、`西游记续集`
+    的剩余部分是「后传」「续集」，不算同一部。
+    """
+    na, nb = _norm(a), _norm(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    for x, y in ((na, nb), (nb, na)):
+        if x.startswith(y) and _VER_SUFFIX.match(x[len(y):]):
+            return True
+    return False
+
+
 _TECH = re.compile(r"(1080p|2160p|720p|480p|1080|2160|720|480|4k|8k|h26[45]|x26[45]|hevc|av1|10bit|webdl|webrip|web"
                    r"|bluray|bdremux|remux|hdr10|hdr|dvdrip|hdtv|bd|ddp?5[_.]?1|dd5[_.]?1|dts|atmos|aac|ac3"
                    r"|flac|itunes|amaz0n|nf|dsnp|hulu|adj|中英字幕|双语字幕|简繁|中字|字幕|国语|粤语|英语"
@@ -823,6 +850,11 @@ def ensure(sid, pwd="", ep=0, title="", series=None, aliases=None, trust=False):
        里，写不了根目录的 /2026/12/02。
     """
     shareid, uk, ck = _share_ctx(sid, pwd)
+    # 同一个分享之前已经整套落过盘（换了个问法、带上了年份/别名又搜回它）：
+    # 直接用网盘里那份，别再转一遍。见 _tf_reuse。
+    got = _tf_reuse(shareid, uk, ep, title)
+    if got is not None:
+        return got
     files = _share_videos(shareid, uk, ck)
     if not files:
         raise RuntimeError("分享里没有视频")
@@ -888,6 +920,9 @@ def _ensure_movie(shareid, uk, ck, f, name, ep, title, dest):
         out["path"] = _dir_of(out["path"]) + "/" + want
         out["server_filename"] = want
         print("[baidu] 改名 -> %s" % want)
+    _tf_put(shareid, uk, {"kind": "movie", "dir": _dir_of(out.get("path")),
+                          "name": out.get("server_filename") or want,
+                          "title": title or ""})
     return out
 
 
@@ -960,6 +995,9 @@ def _ensure_collection(shareid, uk, ck, files, title, dest):
     _rename_collection_rest(tdir, base,
                             {(g.get("server_filename") or "") for g in files} - {name},
                             out.get("fs_id"))
+    _tf_put(shareid, uk, {"kind": "collection", "dir": tdir,
+                          "name": out.get("server_filename") or want,
+                          "title": title or ""})
     return out
 
 
@@ -1001,6 +1039,125 @@ def _share_entry(shareid, uk, ck, d):
     for x in _share_list(shareid, uk, ck, parent or "/", root=(not parent)):
         if (x.get("server_filename") or "") == base:
             return x
+    return None
+
+
+# ---------------------------------------------------------------- 转存去重索引
+#
+# 2026-12-03 的教训：本地是否「已经存过」只看片名对目录名，片名写法一变就漏。
+# 先问「西游记」整套转存 17.2GB，后问「西游记1986版」对不上 → 又搜到同一个
+# 分享 → 又整套转一遍，34.4GB 白占。分享 id（shareid + 分享者 uk）才是这部片
+# 唯一不变的身份，所以按它记「这个分享落到哪个目录」，下次命中直接复用。
+TRANSFER_FILE = os.path.join(DIR, "bd_transfer.json")
+MAX_TRANSFER = 300                     # 索引最多记多少个分享
+_tf = {"d": None}
+_tf_lock = threading.Lock()
+
+
+def _tf_load():
+    if _tf["d"] is None:
+        try:
+            _tf["d"] = json.load(open(TRANSFER_FILE, encoding="utf-8"))
+        except Exception:
+            _tf["d"] = {}
+    return _tf["d"]
+
+
+def _tf_save():
+    try:
+        tmp = TRANSFER_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_tf["d"], f, ensure_ascii=False, indent=1)
+        os.replace(tmp, TRANSFER_FILE)          # 先写临时文件再换，断电不会留半个 json
+    except Exception as e:
+        print("[baidu] 转存索引写入失败（忽略）: %s" % e)
+
+
+def _tf_key(shareid, uk):
+    return "%s|%s" % (shareid, uk or "")
+
+
+def _tf_get(shareid, uk):
+    return _tf_load().get(_tf_key(shareid, uk))
+
+
+def _tf_put(shareid, uk, ent):
+    """记下「这个分享落到哪」。ent: kind / dir / name / title / at"""
+    with _tf_lock:
+        st = _tf_load()
+        ent["at"] = time.time()
+        st[_tf_key(shareid, uk)] = ent
+        if len(st) > MAX_TRANSFER:               # 只留最近的，别让 json 无限长
+            old = sorted(st, key=lambda k: st[k].get("at") or 0)
+            for k in old[:len(st) - MAX_TRANSFER]:
+                st.pop(k, None)
+        _tf_save()
+
+
+def _tf_drop(shareid, uk):
+    with _tf_lock:
+        st = _tf_load()
+        if st.pop(_tf_key(shareid, uk), None) is not None:
+            _tf_save()
+
+
+def _tf_prune(dirs):
+    """日期目录被清理掉之后，把指向它们的索引项也删掉。"""
+    if not dirs:
+        return
+    gone = tuple((d or "").rstrip("/") + "/" for d in dirs)
+    with _tf_lock:
+        st = _tf_load()
+        bad = [k for k, v in st.items()
+               if ((v.get("dir") or "").rstrip("/") + "/").startswith(gone)]
+        for k in bad:
+            st.pop(k, None)
+        if bad:
+            _tf_save()
+            print("[baidu] 转存索引清掉 %d 条（对应目录已删）" % len(bad))
+
+
+def _tf_reuse(shareid, uk, ep, title):
+    """
+    这个分享之前已经转过、如今在网盘哪里 —— 直接拿那个文件，不再转存。
+
+    片名还要核对一遍：同一个大杂烩分享里可能有别的片，不能因为 shareid 一样
+    就把另一部剧的第 1 集当成这部播出去。核对用 _same_show（西游记 /
+    西游记1986版 算同一部），或者索引里记下的原片名。
+    """
+    if not title:
+        return None
+    ent = _tf_get(shareid, uk)
+    if not ent:
+        return None
+    d = (ent.get("dir") or "").rstrip("/")
+    if not d:
+        return None
+    if not (_same_show(d.rsplit("/", 1)[-1], title) or _same_show(ent.get("title") or "", title)):
+        return None
+    try:
+        if ent.get("kind") == "series":
+            eps = _eps_in(d)
+            if eps is None:                      # 目录被删了，索引作废
+                _tf_drop(shareid, uk)
+                return None
+            want = ep if ep > 0 else eps[0][0]
+            for no, x in eps:
+                if no == want:
+                    print("[baidu] 同一分享已落盘 %s，直接复用第%d集（不再转存）" % (d, no))
+                    return x
+            return None
+        # 电影 / 系列合集：按落地文件名对
+        want = _stem(ent.get("name") or title)
+        for x in _list(d):
+            if x.get("isdir"):
+                continue
+            nm = x.get("server_filename") or ""
+            if _stem(nm) == want or _same_show(_stem(nm), title):
+                print("[baidu] 同一分享已落盘 %s，直接复用 %s（不再转存）" % (d, nm[:40]))
+                return x
+    except Exception as e:
+        print("[baidu] 复用检查失败（忽略）: %s" % e)
     return None
 
 
@@ -1108,6 +1265,7 @@ def _ensure_series(shareid, uk, ck, files, ep, title, dest):
         out["path"] = landed + "/" + (out.get("server_filename") or name)
 
     _rename_rest(landed, expect, out.get("fs_id"))
+    _tf_put(shareid, uk, {"kind": "series", "dir": landed, "title": title or ""})
     return out
 
 
@@ -1626,6 +1784,8 @@ def cleanup_old(keep_days=None, dry=False):
         try:
             r["ok"] = bool(_remove(targets))
             r["deleted"] = len(targets) if r["ok"] else 0
+            if r["ok"]:
+                _tf_prune(targets)          # 目录没了，索引里指向它的记录也没用了
         except Exception as e:
             r["ok"] = False
             r["msg"] = str(e)
@@ -1664,7 +1824,7 @@ def _local_hit(title, ep, series):
             if series is not False:
                 # 新布局：<日期>/剧名/第NN集.ext
                 for x in ls:
-                    if x.get("isdir") and _norm(x.get("server_filename")) == _norm(title):
+                    if x.get("isdir") and _same_show(x.get("server_filename"), title):
                         eps = _eps_in(x["path"])
                         hit = pick_eps(eps) if eps else None
                         if hit is not None:
@@ -1684,8 +1844,8 @@ def _local_hit(title, ep, series):
                         return hit
             if series is not True:
                 for x in ls:
-                    if not x.get("isdir") and \
-                            (x.get("server_filename") or "").rsplit(".", 1)[0] == title:
+                    nm = (x.get("server_filename") or "").rsplit(".", 1)[0]
+                    if not x.get("isdir") and (nm == title or _same_show(nm, title)):
                         return x
                 # 系列电影合集：<日期>/终结者/终结者3.mp4。只认完整片名，
                 # 不把同名剧集文件夹里的「第03集」误当成某系列第 3 部电影。
