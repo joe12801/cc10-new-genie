@@ -79,6 +79,7 @@ server/
   tts_server.py          edge-tts HTTP 服务（/tts），部署在常开服务器
 scripts/
   cc10_app.sh            Magisk service.d：开机启动助手
+  cc10_root.sh           Magisk service.d：开机校正 ROOT 为永久允许+不弹提示（防断电回滚）
   wireless-adb.sh        Magisk service.d：开机保留无线 adb (5555)
 boot/
   init.cc10root.rc       注入 boot ramdisk 的开机解锁 adb 脚本
@@ -135,9 +136,11 @@ adb push config.json /data/data/com.cc10.assistant/files/config.json
 
 App 用 root 读 logcat，需在 Magisk 中为该应用 uid 授权 root（或 `magisk --sqlite "INSERT OR REPLACE INTO policies (uid,policy,until,logging,notification) VALUES (<uid>,2,0,0,0)"`）。`policy=2` 是永久允许，`logging=0、notification=0` 才能避免每次 su 都弹提示并拉起 Magisk 管理器。助手启动时会重新校正这三个值，但不能绕过 Magisk 对未授权应用的询问。
 
+**断电重启后授权被回滚**（2026-12-03 实测）：magisk.db 在断电瞬间没落盘，开机读到旧的 `policy=1`，助手 su 全被拒绝、授权界面反复弹。解法是 `scripts/cc10_root.sh` 放进 `/data/adb/service.d/`——它由 Magisk 以 root 执行，不经过 su 授权，直接改库并 `sync` 落盘。注意两个坑：`magisk --sqlite` 执行 `PRAGMA table_info` 会把 magiskd 搞崩；`am force-stop com.topjohnwu.magisk` 会把 magiskd 一起杀掉（之后整机 su 报 `No daemon is currently running`，需 root 执行 `magisk --daemon` 恢复）。
+
 ### 5. 开机自启
 
-把 `scripts/cc10_app.sh`、`scripts/wireless-adb.sh` 放到设备 `/data/adb/service.d/` 并 `chmod 755`。
+把 `scripts/cc10_app.sh`、`scripts/wireless-adb.sh`、`scripts/cc10_root.sh` 放到设备 `/data/adb/service.d/` 并 `chmod 755`。
 
 ## 说「再见」= 退下（静默模式）
 

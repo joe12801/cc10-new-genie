@@ -2605,13 +2605,17 @@ public class AssistantService extends Service {
      * ROOT 授权仍由 Magisk 强制执行；没有 policy=2 时这里并不能绕过系统授权。
      * 已授权后，主动把 logging/notification 归 0，避免重启后一次 su 又拉起授权界面和
      * 50MB+ 的 Magisk 管理器（这台 1GB 盒子很容易因此卡死）。
+     *
+     * 真正的兜底在 /data/adb/service.d/cc10_root.sh（仓库 magisk/ 目录）：
+     * 断电会让 magisk.db 回滚到旧状态（policy=1），那时 App 连 su 都用不了，
+     * 只能由 Magisk 自己的开机脚本来修。这里写完顺手 sync，尽量减少没落盘的窗口。
      */
     void ensureRootQuiet() {
         int uid = android.os.Process.myUid();
         String sql = "update policies set policy=2,logging=0,notification=0,until=0 where uid="
                 + uid + "; select uid,policy,logging,notification,until from policies where uid="
                 + uid + ";";
-        String out = sh("magisk --sqlite \"" + sql + "\"");
+        String out = sh("magisk --sqlite \"" + sql + "\"; sync");
         if (out.contains("policy=2") && out.contains("logging=0") && out.contains("notification=0"))
             Log.i(TAG, "root quiet: uid=" + uid + " policy=2 logging=0 notification=0");
         else Log.w(TAG, "root quiet check unavailable: " + out.trim());
