@@ -41,6 +41,7 @@ import re
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -874,6 +875,88 @@ def yt_prepare(wd="", vid="", h=720, wait=20):
             "pct": round(last_pct, 1), "msg": last_msg, "title": title, "url": ""}
 
 
+# ---------------------------------------------------------------- YouTube 听书
+#
+# mp3.994938.xyz 对超过 900 秒的音频直接 413（它自己的 MUSIC_MAX_DURATION_SEC），
+# 所以几小时一本的合集下不了，只能一集一集来：搜「书名 有声书 第NN集」→
+# 挑 15 分钟以内的 → 下到本地缓存 → 从本地文件播（能 seek，「继续听」才准）。
+AUDIO_DIR = os.path.join(HERE, "audio_cache")
+AUDIO_MAX_SEC = int(os.environ.get("YT_AUDIO_MAX_SEC", "900"))
+AUDIO_BITRATE = int(os.environ.get("YT_AUDIO_BITRATE", "64"))
+
+
+def _yt_ep_of(title):
+    """从标题里抠集号：第01集 / 第1回 / EP01。"""
+    t = title or ""
+    m = re.search(r"第\s*0*(\d{1,3})\s*[集回期話话]", t)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"[Ee][Pp]\.?\s*0*(\d{1,3})(?!\d)", t)
+    if m:
+        return int(m.group(1))
+    return 0
+
+
+def yt_audio_search(book, ep=1, want=6):
+    """
+    在 YouTube 上找这本书的分集，只收 ≤AUDIO_MAX_SEC 的。
+
+    先精确搜「书名 有声书 第NN集」，搜不到再放宽到「书名 有声书」「书名 评书」，
+    这样「下一集」时即使精确集号没有，也能从宽结果里捡。
+    """
+    queries = ["%s 有声书 第%02d集" % (book, ep), "%s 有声书" % book, "%s 评书" % book]
+    seen, out = set(), []
+    for q in queries:
+        try:
+            hits = yt_search(q, limit=12)
+        except Exception as e:
+            print("[yt] 搜 %s 失败: %s" % (q, e))
+            continue
+        for h in hits:
+            vid = h.get("id") or ""
+            dur = h.get("dur") or 0
+            if not vid or vid in seen or dur < 60 or dur > AUDIO_MAX_SEC:
+                continue
+            seen.add(vid)
+            out.append({"vid": vid, "title": h.get("title") or "", "dur": dur,
+                        "ep": _yt_ep_of(h.get("title") or ""),
+                        "channel": h.get("channel") or ""})
+        if len(out) >= want:
+            break
+    out.sort(key=lambda x: (0 if x["ep"] == ep else 1, x["ep"] or 9999))
+    return out
+
+
+def yt_audio_file(vid, bitrate=None):
+    """把一集音频落到本地缓存（首次 30~90 秒），返回 (路径, 是否命中缓存)。"""
+    bitrate = int(bitrate or AUDIO_BITRATE)
+    os.makedirs(AUDIO_DIR, exist_ok=True)
+    p = os.path.join(AUDIO_DIR, "%s_%d.mp3" % (vid, bitrate))
+    if os.path.exists(p) and os.path.getsize(p) > 20000:
+        return p, True
+    url = (YT_API + "/api/music?video_id=" + urllib.parse.quote(vid)
+           + "&bitrate=%d&api_key=" % bitrate + urllib.parse.quote(_yt_key()))
+    tmp = p + ".part"
+    try:
+        with _YT.open(url, timeout=600) as r, open(tmp, "wb") as f:
+            while True:
+                b = r.read(1 << 16)
+                if not b:
+                    break
+                f.write(b)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    if os.path.getsize(tmp) < 20000:
+        os.remove(tmp)
+        raise RuntimeError("音频下载不完整")
+    os.replace(tmp, p)
+    return p, False
+
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1062,6 +1145,194 @@ class H(BaseHTTPRequestHandler):
                     self._json({"ok": False, "msg": str(e)}, 500)
                 return
 
+            # ---------------- 有声书 / 播客 ----------------
+            # 音源在用户自己的网盘里（聚合站没有音频资源，见 baidu_source 那段的说明）。
+            # 这里只负责：列这本书的音频、把播放地址给助手、记/取听到哪儿。
+            if u.path == "/audio/find":
+                if not wd:
+                    self._json({"ok": False, "msg": "缺少 wd"}, 400)
+                    return
+                try:
+                    book, files = baidu_source.audio_find(wd)
+                except Exception as e:
+                    self._json({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}, 502)
+                    return
+                if not files:
+                    self._json({"ok": False, "wd": wd,
+                                "msg": "网盘里没有找到「%s」的音频" % wd})
+                    return
+                prog = baidu_source.audio_progress(book)
+                items = []
+                for f in files:
+                    fid = f.get("fs_id")
+                    items.append({"name": f.get("server_filename") or "",
+                                  "fid": fid, "size": f.get("size") or 0,
+                                  "url": "/bd.mp4?fid=%s&ct=audio/mpeg" % fid})
+                # 上次听到哪一集、听到第几秒 —— 名字对得上就接着那儿放
+                idx, pos = 0, 0
+                if prog.get("pos"):
+                    for i, it in enumerate(items):
+                        if it["name"] == prog.get("name"):
+                            idx, pos = i, int(prog["pos"])
+                            break
+                self._json({"ok": True, "book": book, "count": len(items),
+                            "index": idx, "pos": pos, "items": items})
+                return
+
+            if u.path == "/audio/lib":
+                try:
+                    self._json({"ok": True, "books": baidu_source.audio_lib()})
+                except Exception as e:
+                    self._json({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}, 500)
+                return
+
+            if u.path == "/audio/progress":
+                try:
+                    book = (q.get("book") or [""])[0].strip()
+                    raw = (q.get("pos") or [""])[0].strip()
+                    name = (q.get("name") or [""])[0]
+                    r = baidu_source.audio_progress(book, int(raw) if raw else None, name)
+                    self._json(dict(r, ok=True))
+                except Exception as e:
+                    self._json({"ok": False, "msg": str(e)}, 400)
+                return
+
+            # YouTube 听书：先搜分集（不下载），再按 vid 下载到本地缓存
+            if u.path == "/audio/yt":
+                if not wd:
+                    self._json({"ok": False, "msg": "缺少 wd"}, 400)
+                    return
+                try:
+                    ep = int((q.get("ep") or ["1"])[0] or 1)
+                except ValueError:
+                    ep = 1
+                try:
+                    items = yt_audio_search(wd, ep)
+                except Exception as e:
+                    self._json({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}, 502)
+                    return
+                if not items:
+                    self._json({"ok": False, "wd": wd, "ep": ep,
+                                "msg": "YouTube 上没搜到「%s」15 分钟以内的分集" % wd})
+                    return
+                prog = baidu_source.audio_progress(wd)
+                self._json({"ok": True, "book": wd, "ep": ep,
+                            "max_sec": AUDIO_MAX_SEC, "pos": prog.get("pos") or 0,
+                            "items": items})
+                return
+
+            if u.path == "/audio/yt/get":
+                vid = (q.get("vid") or [""])[0].strip()
+                if not vid:
+                    self._json({"ok": False, "msg": "缺少 vid"}, 400)
+                    return
+                # 已经整集落盘了：给带 Range 的本地文件地址，「继续听」能精确 seek。
+                # 还没落盘：给实时转发地址 —— 先下后播要等十几分钟（实测 27KB/s），
+                # 边下边播 30 秒就能出声，播完这一集本地也就有完整文件了。
+                p = os.path.join(AUDIO_DIR, "%s_%d.mp3" % (vid, AUDIO_BITRATE))
+                if os.path.exists(p) and os.path.getsize(p) > 20000:
+                    self._json({"ok": True, "vid": vid, "cached": True,
+                                "size": os.path.getsize(p),
+                                "url": "/audio/file?vid=" + urllib.parse.quote(vid)})
+                else:
+                    self._json({"ok": True, "vid": vid, "cached": False, "size": 0,
+                                "url": "/audio/live?vid=" + urllib.parse.quote(vid)})
+                return
+
+            # 边下边播：把 API 的 mp3 流原样转给播放器，同时写一份到本地缓存
+            if u.path == "/audio/live":
+                vid = (q.get("vid") or [""])[0].strip()
+                if not vid:
+                    self._json({"ok": False, "msg": "缺少 vid"}, 400)
+                    return
+                url = (YT_API + "/api/music?video_id=" + urllib.parse.quote(vid)
+                       + "&bitrate=%d&api_key=" % AUDIO_BITRATE + urllib.parse.quote(_yt_key()))
+                try:
+                    resp = _YT.open(url, timeout=120)
+                except urllib.error.HTTPError as e:
+                    detail = ""
+                    try:
+                        detail = e.read(300).decode("utf-8", "replace")
+                    except Exception:
+                        pass
+                    print("[yt] live %s -> %s %s" % (vid, e.code, detail[:120]))
+                    self._json({"ok": False,
+                                "msg": "这一集下不了（%d）" % e.code,
+                                "detail": detail[:200]}, 502)
+                    return
+                except Exception as e:
+                    self._json({"ok": False, "msg": "%s: %s" % (type(e).__name__, e)}, 502)
+                    return
+                os.makedirs(AUDIO_DIR, exist_ok=True)
+                final = os.path.join(AUDIO_DIR, "%s_%d.mp3" % (vid, AUDIO_BITRATE))
+                tmp = final + ".%d.part" % id(self)
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Accept-Ranges", "none")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                try:
+                    with open(tmp, "wb") as f:
+                        while True:
+                            b = resp.read(65536)
+                            if not b:
+                                break
+                            f.write(b)
+                            self.wfile.write(b)
+                    if os.path.getsize(tmp) > 20000:
+                        os.replace(tmp, final)      # 整集下完，下次直接读本地文件
+                        print("[yt] 音频缓存完成 %s %dKB" % (vid, os.path.getsize(final) // 1024))
+                except Exception as e:
+                    print("[yt] live 转发中断 %s: %s" % (vid, e))
+                finally:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    try:
+                        if os.path.exists(tmp):
+                            os.remove(tmp)
+                    except OSError:
+                        pass
+                return
+
+            # 本地缓存文件 + Range（能 seek，「继续听」从记录的位置接着放）
+            if u.path == "/audio/file":
+                vid = (q.get("vid") or [""])[0].strip()
+                p = os.path.join(AUDIO_DIR, "%s_%d.mp3" % (vid, AUDIO_BITRATE))
+                if not vid or not os.path.exists(p):
+                    self._json({"ok": False, "msg": "音频还没准备好"}, 404)
+                    return
+                size = os.path.getsize(p)
+                rng = (self.headers.get("Range") or "").strip()
+                m = re.match(r"bytes=(\d+)-(\d*)", rng)
+                if m:
+                    start = int(m.group(1))
+                    stop = int(m.group(2)) if m.group(2) else size - 1
+                else:
+                    start, stop = 0, size - 1
+                start = max(0, min(start, size - 1))
+                stop = max(start, min(stop, size - 1))
+                ln = stop - start + 1
+                self.send_response(206 if rng else 200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Length", str(ln))
+                if rng:
+                    self.send_header("Content-Range", "bytes %d-%d/%d" % (start, stop, size))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                with open(p, "rb") as f:
+                    f.seek(start)
+                    left = ln
+                    while left > 0:
+                        b = f.read(min(65536, left))
+                        if not b:
+                            break
+                        self.wfile.write(b)
+                        left -= len(b)
+                return
+
             # 百度网盘 App 自己播：服务端只做「搜片 → 转存到 /年/月/日 → adb 点开」。
             # 这个号是 SVIP，App 里是满速原画；/bd.mp4 那条代理受非会员限速，
             # 0.14MB/s 对 1.5GB 一集根本放不动，只剩兜底价值。
@@ -1180,7 +1451,13 @@ class H(BaseHTTPRequestHandler):
                 # 流式转发：6GB 的 4K 一次性读进内存会直接把服务打死
                 try:
                     self.send_response(206 if resp.status == 206 else resp.status)
-                    self.send_header("Content-Type", resp.headers.get("Content-Type") or "video/mp4")
+                    # ct=audio/mpeg：同一个代理也用来放有声书（mp3）。只认严格的 mime 形状，
+                    # 不让外部字符串直接进响应头。
+                    ct = (q.get("ct") or [""])[0].strip()
+                    if not re.match(r"^[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+$", ct):
+                        ct = ""
+                    self.send_header("Content-Type",
+                                     ct or resp.headers.get("Content-Type") or "video/mp4")
                     for k in ("Content-Length", "Content-Range"):
                         v = resp.headers.get(k)
                         if v:

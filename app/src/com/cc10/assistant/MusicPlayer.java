@@ -25,6 +25,13 @@ public class MusicPlayer {
     /** 预取好的下一首地址：服务端解析一首歌要十几秒，提前拿好才能无缝切歌 */
     volatile String nextUrl = null;
     volatile int nextUrlIndex = -1;
+    /**
+     * true = 队列里的第二列已经是播放地址（有声书：服务端直接给 /bd.mp4 代理），
+     * 不再走 /stream_pcm 解析。false = 点歌，第二列是歌手名。
+     */
+    volatile boolean direct = false;
+    /** 起播后跳到这个位置（续听用，毫秒） */
+    volatile int startOffset = 0;
 
     public MusicPlayer(AudioManager am, String base, String token) {
         this.am = am; this.base = base; this.token = token;
@@ -32,12 +39,58 @@ public class MusicPlayer {
 
     public synchronized void playSongs(List<String[]> songs) {
         stop();
+        direct = false;
         queue = songs;
         index = -1;
         nextUrl = null;
         nextUrlIndex = -1;
+        startOffset = 0;
         active = true;
         next();
+    }
+
+    /**
+     * 直接播一组地址（有声书）。items 每项是 {标题, 完整 URL}；
+     * startIndex 从 0 开始，startPosMs 是这一集已经听了多久（续听）。
+     */
+    public synchronized void playUrls(List<String[]> items, int startIndex, int startPosMs) {
+        stop();
+        direct = true;
+        queue = items;
+        index = Math.max(0, startIndex) - 1;
+        nextUrl = null;
+        nextUrlIndex = -1;
+        startOffset = Math.max(0, startPosMs);
+        active = true;
+        next();
+    }
+
+    /** 当前在放的这一集的标题（写进度用） */
+    public String currentName() {
+        try {
+            return index >= 0 && index < queue.size() ? queue.get(index)[0] : "";
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** 当前播放位置（毫秒），没在放就是 0 */
+    public int position() {
+        try {
+            MediaPlayer p = mp;
+            return p == null ? 0 : p.getCurrentPosition();
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    public synchronized void seekBy(int ms) {
+        try {
+            MediaPlayer p = mp;
+            if (p == null) return;
+            int to = p.getCurrentPosition() + ms;
+            p.seekTo(Math.max(0, to));
+        } catch (Exception ignored) {}
     }
 
     /** 后台预取指定序号歌曲的播放地址，切歌时直接命中，避免十几秒空白 */
@@ -71,7 +124,9 @@ public class MusicPlayer {
         String[] s = queue.get(index);
         Log.i(TAG, "play [" + index + "] " + s[1] + " - " + s[0]);
         String url;
-        if (nextUrlIndex == index && nextUrl != null) {
+        if (direct) {
+            url = s.length > 1 ? s[1] : "";
+        } else if (nextUrlIndex == index && nextUrl != null) {
             url = nextUrl; nextUrl = null; nextUrlIndex = -1;
             Log.i(TAG, "url prefetched, instant start");
         } else {
@@ -79,7 +134,9 @@ public class MusicPlayer {
         }
         if (url == null || url.length() == 0) { Log.e(TAG, "no url, skip"); next(); return; }
         final int seq = ++playSeq;
-        prefetch(index + 1);
+        final int seekTo = startOffset;
+        startOffset = 0;
+        if (!direct) prefetch(index + 1);
         try {
             if (mp != null) { try { mp.release(); } catch (Exception ignored) {} mp = null; }
             mp = new MediaPlayer();
@@ -92,7 +149,11 @@ public class MusicPlayer {
                 public boolean onError(MediaPlayer m, int w, int e) { Log.e(TAG, "mp error " + w + "/" + e); next(); return true; }
             });
             mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-                public void onPrepared(MediaPlayer m) { m.start(); watchSound(seq); watchProgress(seq); }
+                public void onPrepared(MediaPlayer m) {
+                    // 续听：prepare 完成才能 seek（在 setDataSource 之后调是无效的）
+                    if (seekTo > 0) { try { m.seekTo(seekTo); } catch (Exception ignored) {} }
+                    m.start(); watchSound(seq); watchProgress(seq);
+                }
             });
             mp.prepareAsync();
         } catch (Exception e) { Log.e(TAG, "play", e); next(); }

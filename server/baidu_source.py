@@ -2017,6 +2017,173 @@ def probe(title, aliases=None, limit=6):
     return out
 
 
+# ---------------------------------------------------------------- 有声书 / 播客
+#
+# 音源只在**用户自己的网盘**里。2026-12-03 实测：聚合站搜「单田芳」「郭德纲 相声」
+# 「有声小说」全是 0 候选（那几个站只收影视），YouTube 那条路缺 yt_key。
+# 所以这里只做三件事：找到书、按顺序列集、记住听到哪儿。
+AUDIO_EXT = (".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".m4b", ".ape", ".wma")
+PROGRESS_FILE = os.path.join(DIR, "audio_progress.json")
+_NAT = re.compile(r"(\d+)")
+_LIB = {"at": 0.0, "v": None}
+_LIB_LOCK = threading.Lock()
+
+
+def _is_audio(name):
+    return (name or "").lower().endswith(AUDIO_EXT)
+
+
+def _nat_key(name):
+    """
+    自然排序：第2集 要排在 第10集 前面。
+
+    纯字符串排序会排成 10、2、20、3，有声书一集一集听的时候顺序全乱。
+    元组第一位区分「数字/非数字」，避免 int 和 str 直接比大小。
+    """
+    return [(0, int(t), "") if t.isdigit() else (1, 0, t) for t in _NAT.split(name or "")]
+
+
+def _audio_files(path, depth=2, cap=500):
+    """目录里的音频文件（默认往下两层：「书/第一部/001.mp3」这种结构很常见）。"""
+    out = []
+
+    def walk(p, lvl):
+        if len(out) >= cap:
+            return
+        try:
+            ls = _list(p)
+        except Exception as e:
+            print("[audio] 列目录失败 %s: %s" % (p, e))
+            return
+        for x in ls:
+            if len(out) >= cap:
+                return
+            if x.get("isdir"):
+                if lvl < depth:
+                    walk(x.get("path") or p, lvl + 1)
+                continue
+            if _is_audio(x.get("server_filename")):
+                out.append(x)
+
+    walk(path, 0)
+    out.sort(key=lambda x: _nat_key(x.get("server_filename") or ""))
+    return out
+
+
+def _audio_roots():
+    """可能放书的目录：根目录下的文件夹（跳过本服务自己的日期目录和 apps）。"""
+    out = []
+    try:
+        for x in _list("/"):
+            if not x.get("isdir"):
+                continue
+            nm = x.get("server_filename") or ""
+            if re.match(r"^\d{4}$", nm) or nm in ("apps", "OpenClaw_Backups"):
+                continue
+            out.append(x)
+    except Exception as e:
+        print("[audio] 列根目录失败: %s" % e)
+    return out
+
+
+def audio_find(keyword, cap=500):
+    """
+    按书名找音频 -> (书名, [音频文件])，找不到返回 (None, [])。
+
+    顺序：根目录里名字对得上的文件夹 → 根目录平铺的音频 → 书库型目录
+    （有声书/听书/评书/相声/播客/音频）。只扫一层，不做全盘递归。
+    """
+    kw = _norm(keyword)
+    books = _audio_roots()
+    for x in books:
+        nm = x.get("server_filename") or ""
+        if kw and (_same_show(nm, keyword) or kw in _norm(nm)):
+            files = _audio_files(x.get("path"), cap=cap)
+            if files:
+                return nm, files
+    try:
+        flat = [x for x in _list("/")
+                if not x.get("isdir") and _is_audio(x.get("server_filename"))]
+    except Exception:
+        flat = []
+    if kw:
+        flat = [x for x in flat if kw in _norm(x.get("server_filename"))]
+    if flat:
+        flat.sort(key=lambda x: _nat_key(x.get("server_filename") or ""))
+        return "根目录音频", flat
+    if not kw:
+        for x in books:
+            nm = x.get("server_filename") or ""
+            if any(k in nm for k in ("有声", "听书", "评书", "相声", "播客", "音频", "书")):
+                files = _audio_files(x.get("path"), cap=cap)
+                if files:
+                    return nm, files
+    return None, []
+
+
+def audio_lib(limit=30, ttl=600):
+    """
+    网盘里能听的书（书名 / 集数 / 大小）。根目录有几十个文件夹，逐个列一遍要十几秒，
+    所以结果缓存 10 分钟 —— 问「有什么书」不会每次都把网盘翻一遍。
+    """
+    with _LIB_LOCK:
+        if _LIB["v"] is not None and time.time() - _LIB["at"] < ttl:
+            return _LIB["v"]
+    out = []
+    for x in _audio_roots():
+        files = _audio_files(x.get("path"), depth=2, cap=200)
+        if files:
+            out.append({"book": x.get("server_filename"), "path": x.get("path"),
+                        "count": len(files),
+                        "size": sum((f.get("size") or 0) for f in files)})
+        if len(out) >= limit:
+            break
+    out.sort(key=lambda b: -b["count"])
+    with _LIB_LOCK:
+        _LIB["v"] = out
+        _LIB["at"] = time.time()
+    return out
+
+
+_pg = {"d": None}
+_pg_lock = threading.Lock()
+
+
+def _pg_load():
+    if _pg["d"] is None:
+        try:
+            _pg["d"] = json.load(open(PROGRESS_FILE, encoding="utf-8"))
+        except Exception:
+            _pg["d"] = {"last": "", "books": {}}
+    return _pg["d"]
+
+
+def audio_progress(book="", pos=None, name=""):
+    """
+    读写听书进度。book 为空时返回「上次在听的那本」。
+
+    pos 传了就是写：说话的人正在听，每 15 秒报一次当前位置；下次说「继续听」
+    从这儿接着放。只留 pos/name/at，不存整条队列。
+    """
+    with _pg_lock:
+        st = _pg_load()
+        if book and pos is not None:
+            st.setdefault("books", {})[book] = {
+                "pos": max(0, int(pos)), "name": name or "", "at": time.time()}
+            st["last"] = book
+            try:
+                tmp = PROGRESS_FILE + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(st, f, ensure_ascii=False, indent=1)
+                os.replace(tmp, PROGRESS_FILE)
+            except Exception as e:
+                print("[audio] 进度写入失败: %s" % e)
+        b = book or st.get("last") or ""
+        ent = (st.get("books") or {}).get(b) or {}
+        return {"book": b, "pos": ent.get("pos") or 0, "name": ent.get("name") or "",
+                "at": ent.get("at") or 0}
+
+
 def health():
     info = {"login": logged_in(), "saved": len(_state()), "ok": False}
     try:
