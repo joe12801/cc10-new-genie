@@ -269,15 +269,52 @@ public class AssistantService extends Service {
             "org.xbmc.kodi",
             "com.cc10.assistant",                    // 我们自己的播放器
     };
-    static final String AMP_CTL = "Audio Amp Playback Volume";
-    static final int AMP_MAX = 7;
+    static final String AMP_CTL = "Audio Amp Playback Volume";    static final int AMP_MAX = 7;
     /** 功放当前档位；-1 = 还没从混音器读过 */
     static volatile int ampVol = -1;
     static volatile long fgAt = 0;
     static volatile String fgPkg = "";
 
-    /** 前台包名。4 秒缓存：静音循环跑得很勤，每次都 dump 会把这颗 MT8167 拖慢 */
-    String foregroundPkg() {
+    /*
+     * 「白名单 App 正在播放」的判定与缓存。
+     *
+     * 这个 App 没有 BIND_NOTIFICATION_LISTENER 权限，拿不到 MediaSession 的
+     * 系统回调，只能用 root 读 `dumpsys media_session`。而静音循环 120ms 一跳，
+     * 每跳都 fork 一次 su 会把 MT8167 拖垮，所以结果缓存 2 秒：
+     * 播放状态的变化（暂停/换集）最多慢 2 秒被看见，可以接受。
+     */
+    static volatile long mediaAt = 0;
+    static volatile boolean mediaPlaying = false;
+
+    boolean mediaPlaying(String pkg) {
+        long now = System.currentTimeMillis();
+        if (now - mediaAt < 2000) return mediaPlaying;
+        mediaAt = now;
+        mediaPlaying = false;
+        try {
+            String out = sh("dumpsys media_session");
+            if (out != null && out.length() > 0) {
+                // 只取这个包自己的会话段落：state=3 是 PLAYING（6/7/8 缓冲/快进也算在播）
+                String[] lines = out.split("\n");
+                boolean inPkg = false;
+                for (String l : lines) {
+                    if (l.contains("package=")) inPkg = l.contains("package=" + pkg);
+                    else if (l.contains("Media button session is")) inPkg = l.contains(pkg);
+                    if (inPkg && l.contains("state=PlaybackState")) {
+                        java.util.regex.Matcher m = java.util.regex.Pattern
+                                .compile("state=(\\d+)").matcher(l);
+                        if (m.find()) {
+                            int st = Integer.parseInt(m.group(1));
+                            if (st == 3 || st == 6 || st == 7 || st == 8) mediaPlaying = true;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return mediaPlaying;
+    }
+
+    /** 前台包名。4 秒缓存：静音循环跑得很勤，每次都 dump 会把这颗 MT8167 拖慢 */    String foregroundPkg() {
         long now = System.currentTimeMillis();
         if (now - fgAt < 3000) return fgPkg;
         fgAt = now;
@@ -323,20 +360,28 @@ public class AssistantService extends Service {
 
     /** 当前是不是在白名单 App 里看片 */
     boolean inVolumeWhitelist() {
-        /*
-         * 只在「真的有声音在放」的时候才去查前台包名。
-         *
-         * dumpsys activity 在这颗 MT8167 上单次就要 200ms 量级，静音循环 5 秒
-         * 跑一次、音量键每按一下也查一次，叠加起来用户明显感觉卡（2026-12-03
-         * 实测「好像很卡」）。没在播的时候根本不需要知道前台是谁。
-         */
-        if (!am.isMusicActive()) return false;
         String p = foregroundPkg();
         if (p == null || p.length() == 0) return false;
+        boolean white = false;
         for (String w : VOL_WHITELIST) {
-            if (p.equals(w) || p.startsWith(w)) return true;
+            if (p.equals(w) || p.startsWith(w)) { white = true; break; }
         }
-        return false;
+        if (!white) return false;
+        /*
+         * 2026-12-03 用户：「红果的声音还是不行，手动加音量就马上静音」。
+         *
+         * 根因：这里原来第一行是 `if (!am.isMusicActive()) return false;`。
+         * 红果 TV 是 Flutter 播放器，AudioManager.isMusicActive() 在它身上**恒为 false**
+         * （日志实测：红果在播、media_session state=3，而 mute tick 一直 unlock=false，
+         * fg 明明是 com.hongguotv.nativeapp）。于是白名单形同虚设，静音循环每 120ms
+         * 把 MUSIC/TTS 压回 0；用户手动调上来的音量立刻被打回去，听起来就是「一调就静音」。
+         *
+         * 现在改成「前台是白名单 App + 它确实在播」：先看 isMusicActive（对普通播放器
+         * 够用、也最便宜），不成立再看 MediaSession 的 PlaybackState（红果这类靠它）。
+         * 判断只看前台 App 自己的会话，避免把别处的声音当成本 App 在播。
+         */
+        if (am.isMusicActive()) return true;
+        return mediaPlaying(p);
     }
 
     /** 读功放档位（0..7）。读不到就当 5，总比当 0 好 —— 0 是真静音。 */
@@ -418,10 +463,24 @@ public class AssistantService extends Service {
     static volatile int videoVolWritten = -1;
 
     /** 播放中音量条被改过：记下来，下次点播沿用 */
+    static volatile long lastVideoVolSaveAt = 0;
+
+    /*
+     * 只在「刚按过音量键 / 刚说完大小声」之后的一小段窗口里记录，并且 1 秒最多记一次。
+     *
+     * 2026-12-03 实测：红果播放时 REMEMBER 在 120ms 的静音循环里被反复调用，
+     * 而 Flutter 播放器自己也在改 STREAM_MUSIC（日志里 video volume 在 13/19/25/31
+     * 之间来回跳），结果每次读到的值都不一样，配置被不停覆盖、音量听起来忽大忽小。
+     * 属于「用户的意图」只有按键/语音那一下，其余时间看到的波动都是 App 内部在动。
+     */
     void rememberVideoVol() {
+        long now = System.currentTimeMillis();
+        if (now > volKeyGraceUntil + 2000) return;      // 不在用户操作窗口内，忽略 App 自己的抖动
+        if (now - lastVideoVolSaveAt < 1000) return;
         try {
             int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-            if (cur > 0 && videoVolWritten >= 0 && cur != videoVolWritten) {
+            if (cur > 0 && cur != videoVol()) {
+                lastVideoVolSaveAt = now;
                 videoVolWritten = cur;
                 saveCfg("video_volume", String.valueOf(cur));
                 Log.i(TAG, "video volume -> " + cur);
@@ -602,9 +661,23 @@ public class AssistantService extends Service {
              * 不能交给系统：这台机器 AudioService 的扬声器音量索引恒为 0，
              * 按音量键只是「0 再加一档仍然 0」，用户看到的现象就是
              * 「一调大，声音自己又关了」。真正管声音的是混音器上的功放。
+             *
+             * 2026-12-03 补充：功放调到 7 档（顶格）后就没法再响了，用户在红果里
+             * 按音量键仍是「一加就静音」。所以这里同时把系统视频音量抬起来（MUSIC/TTS
+             * 一组），并写进 video_volume，让静音循环按新值放开，不再 900ms 后压回 0。
              */
-            ampSet(ampGet() + (delta > 0 ? 1 : -1));
+            int cur = ampGet();
+            int want = Math.max(0, Math.min(AMP_MAX, cur + (delta > 0 ? 1 : -1)));
+            if (want != cur) ampSet(want);
+            int v = videoVol() + (delta > 0 ? 10 : -10);
+            v = Math.max(0, Math.min(100, v));
+            saveCfg("video_volume", String.valueOf(v));
+            try { am.setStreamVolume(AudioManager.STREAM_MUSIC, v, 0); } catch (Exception ignored) {}
+            try { am.setStreamVolume(STREAM_TTS, v, 0); } catch (Exception ignored) {}
+            videoVolWritten = v;
+            soundUnlocked = true;
             volKeyGraceUntil = System.currentTimeMillis() + 900;
+            Log.i(TAG, "volkey(movie) " + delta + " amp=" + want + "/" + AMP_MAX + " vol=" + v);
             return;
         }
         if (movieAudioActive()) return;   // 交给系统，那边 MUSIC 是通的
