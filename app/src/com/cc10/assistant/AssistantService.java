@@ -358,6 +358,34 @@ public class AssistantService extends Service {
         return fgPkg;
     }
 
+    /**
+     * pkg 最近一次「切到前台」的时间戳，0 = 没记录。
+     *
+     * 跟 foregroundPkg 用同一份 UsageStats，不需要 root、不用 dump。
+     * 用来回答「它到底开起来过没有」——只查当前前台会被抢屏的 App 骗。
+     */
+    long lastForegroundAt(String pkg) {
+        try {
+            android.app.usage.UsageStatsManager usm =
+                    (android.app.usage.UsageStatsManager) getSystemService(Context.USAGE_STATS_SERVICE);
+            if (usm == null) return 0;
+            long now = System.currentTimeMillis();
+            java.util.List<android.app.usage.UsageStats> st =
+                    usm.queryUsageStats(android.app.usage.UsageStatsManager.INTERVAL_BEST,
+                            now - 120000, now);
+            if (st == null) return 0;
+            long best = 0;
+            for (android.app.usage.UsageStats s : st) {
+                if (pkg.equals(s.getPackageName()) && s.getLastTimeUsed() > best) {
+                    best = s.getLastTimeUsed();
+                }
+            }
+            return best;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
     /** 当前是不是在白名单 App 里看片 */
     boolean inVolumeWhitelist() {
         String p = foregroundPkg();
@@ -1719,6 +1747,21 @@ public class AssistantService extends Service {
         String kw = llmExtractTitle(clean);
         if (kw.length() == 0) kw = extractMovieName(clean);
         if (kw.length() == 0) { speak("你想看什么电影？"); return; }
+        /*
+         * 片名恰好就是个 App 名 → 用户说的是 App，不是片子，开 App 就完了。
+         *
+         * 2026-12-03 实测：「红果短剧」被模型判成 movie|红果，服务端真去网盘搜「红果」，
+         * 捞到一个 47 个视频的野分享，把它的 1.mp4 转存改名成 /2026/12/03/红果.mp4 ——
+         * 既播不出来，还往网盘里塞垃圾（西游记那套 18.5GB 也是这么重复转存了两份）。
+         * 点名了片源（网盘/夸克/油管）的不算，那种是用户真要在某个源里找片。
+         */
+        String appOnly = appAliasExact(kw);
+        if (appOnly != null && !wantBaidu && !wantQuark && !isYoutube(text)) {
+            Log.i(TAG, "movie title is an app name, open app instead: " + kw + " -> " + appOnly);
+            say("正在打开" + labelOf(appOnly, kw) + "。");
+            openTarget(appOnly, labelOf(appOnly, kw));
+            return;
+        }
         movieFlowAt = System.currentTimeMillis();
         // 电影还是电视剧：说了「第N集」的肯定是剧集，否则问大模型（问不出来给 -1，
         // 服务端退回按分享里的文件猜）。剧集会整套转存，换集才不用再等一次转存。
@@ -2524,14 +2567,52 @@ public class AssistantService extends Service {
                     || name.contains("里的"))) return false;
         String target = resolveApp(name);
         if (target == null) return false;
-        final String pkg = target.indexOf('/') > 0 ? target.substring(0, target.indexOf('/')) : target;
-        String label = name;
+        String label = labelOf(target, name);
+        Log.i(TAG, "app open: " + text + " -> " + target);
+        say("正在打开" + label + "。");
+        openTarget(target, label);
+        return true;
+    }
+
+    /** 别名表里最能代表 target 的叫法（当播报词用）；都不匹配就用用户原话 */
+    String labelOf(String target, String fallback) {
+        String label = fallback;
         for (String e : APP_ALIAS) {
             int eq = e.indexOf('=');
             if (e.substring(eq + 1).equals(target) && eq > label.length()) label = e.substring(0, eq);
         }
-        Log.i(TAG, "app open: " + text + " -> " + target);
-        say("正在打开" + label + "。");
+        return label;
+    }
+
+    /**
+     * kw 是不是「就是个 App 名」——只有完全对得上别名表才算（红果 / 红果短剧 / 短剧 / 夸克…）。
+     *
+     * 故意用全等而不是包含：片名里带「播放器」三个字的电影不该被当成开 App。
+     */
+    String appAliasExact(String kw) {
+        if (kw == null) return null;
+        String n = kw.toLowerCase().replaceAll("[\\s·\\-_.]", "");
+        if (n.length() < 2 || n.length() > 8) return null;
+        String best = null;
+        int bestLen = 0;
+        for (String e : APP_ALIAS) {
+            int eq = e.indexOf('=');
+            String a = e.substring(0, eq).toLowerCase().replaceAll("[\\s·\\-_.]", "");
+            if (a.length() < 2) continue;
+            if (n.equals(a) || n.equals(a + "app") || n.equals(a + "软件")) {
+                if (a.length() > bestLen) { best = e.substring(eq + 1); bestLen = a.length(); }
+            }
+        }
+        return best;
+    }
+
+    /**
+     * 真正把 target 拉起来（包名，或 包名/Activity），并接管后续：盯精灵音乐 + 校验开没开。
+     * 两个入口共用（语音「打开XX」、片名其实是个 App 名），免得各写一遍走偏。
+     */
+    void openTarget(String target, String label) {
+        final String pkg = target.indexOf('/') > 0 ? target.substring(0, target.indexOf('/')) : target;
+        final String fl = label;
         musicUnlockUntil = 0;
         try {
             android.content.Intent i;
@@ -2552,19 +2633,49 @@ public class AssistantService extends Service {
             Log.w(TAG, "startActivity failed, fallback su: " + e.getMessage());
             sh("su -c am start -n " + target);
         }
-        final String fl = label;
         // 云端常把「打开红果短剧」同时当成点歌派给精灵自己的音乐技能：
         // 我们开了 App，它却在后台放酷狗的歌，还把音乐页顶到前台。开完 App 盯一会儿，
         // 一响就掐、被抢了前台就把 App 拉回来。
         watchGenieMusic(fl, pkg);
+        verifyAppOpen(pkg, fl);
+    }
+
+    /**
+     * 开完 App 之后确认它到底有没有到前台，没到才播报「没打开」。
+     *
+     * 原来只查 2.5 秒那一瞬间的前台。2026-12-03 用户实测：说「打开红果短剧」，红果确实
+     * 起来了，但同一秒精灵音乐页把前台抢走 → 2.5 秒时前台是精灵 → 播报「红果短剧没打开，
+     * 再试一次？」。用户看着红果开着，听到这句，以为报错了。误报比漏报讨厌得多。
+     *
+     * 现在：查 5 轮（约 7.5 秒）；前台是精灵算「被抢」（watchGenieMusic 会掐掉并拉回，
+     * 不算失败）；最后再问 UsageStats——启动之后它到过前台就算开成功。
+     */
+    void verifyAppOpen(final String pkg, final String fl) {
+        final long askedAt = System.currentTimeMillis();
         new Thread(new Runnable() { public void run() {
-            try { Thread.sleep(2500); } catch (Exception ignored) {}
-            fgAt = 0;                            // 这份缓存是开 App 之前的，作废
-            String fg = foregroundPkg();
-            Log.i(TAG, "app open result: fg=" + fg + " want=" + pkg);
-            if (fg == null || !fg.startsWith(pkg)) say(fl + "没打开，再试一次？");
+            try {
+                for (int k = 0; k < 5; k++) {
+                    Thread.sleep(1500);
+                    fgAt = 0;                       // 缓存是上一轮的，作废
+                    String fg = foregroundPkg();
+                    if (fg != null && fg.startsWith(pkg)) {
+                        Log.i(TAG, "app open ok: " + pkg + " (check " + k + ")");
+                        return;
+                    }
+                    if (fg != null && fg.startsWith(GENIE_PKG)) {
+                        Log.i(TAG, "app open: genie page stole front, left to watchGenieMusic (" + pkg + ")");
+                    }
+                }
+                long t = lastForegroundAt(pkg);
+                if (t >= askedAt) {                 // 开起来过，只是被抢/被切走
+                    Log.i(TAG, "app open ok by usage: " + pkg + " +" + (t - askedAt) + "ms");
+                    return;
+                }
+                Log.w(TAG, "app open failed: want=" + pkg + " fg=" + foregroundPkg()
+                        + " lastForeground=" + (t == 0 ? -1 : t - askedAt) + "ms");
+                say(fl + "没打开，再试一次？");
+            } catch (Throwable ignored) {}
         }}).start();
-        return true;
     }
 
     // ---------------- 短剧点播 ----------------
