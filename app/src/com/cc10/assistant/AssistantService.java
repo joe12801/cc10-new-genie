@@ -1266,15 +1266,17 @@ public class AssistantService extends Service {
         // 明确排除：点歌、天气等
         if (t.contains("天气") || t.contains("气温")) return false;
         if (t.contains("电视机") && !t.contains("看")) return false;
-        boolean key = t.contains("电视") || t.contains("直播") || t.contains("卫视")
-                || t.contains("看台") || t.contains("换台") || t.contains("频道")
-                || t.contains("新闻联播") || t.contains("珠江台") || t.contains("广东台")
-                || t.contains("体育台") || t.contains("少儿台");
+        // 「电视剧」是点播不是直播：「我要看狂飙这部电视剧」里的「电视」不能拿去猜频道
+        String s = t.replace("电视剧", "");
+        boolean key = s.contains("电视") || s.contains("直播") || s.contains("卫视")
+                || s.contains("看台") || s.contains("换台") || s.contains("频道")
+                || s.contains("新闻联播") || s.contains("珠江台") || s.contains("广东台")
+                || s.contains("体育台") || s.contains("少儿台");
         if (key) return true;
         // 直接说出频道名，如「广东卫视」（已由上一条覆盖）、「广州综合」「大湾区卫视」
         if (live != null) {
             for (String name : live.channels.keySet()) {
-                if (t.contains(name)) return true;
+                if (s.contains(name)) return true;
             }
         }
         return false;

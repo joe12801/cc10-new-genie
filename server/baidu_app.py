@@ -303,6 +303,24 @@ def enter(path, nodes=None, scrolls=4):
                 nodes = _dismiss_upsell(ui())
                 hit = _find(nodes, seg)
             if not hit:
+                # 刚转存/刚改名的目录在 App 列表里要几十秒才出现（百度列表接口有缓存，
+                # 实测 2026-12-03：建好改名后 20 秒内刷一次看不到，隔一分多钟就有了），
+                # 多刷几轮再放弃
+                for wait in (6, 10, 15):
+                    time.sleep(wait)
+                    nodes = _dismiss_upsell(_refresh())
+                    hit = _find(nodes, seg)
+                    for i in range(scrolls + 1):
+                        if hit:
+                            break
+                        _adb("shell", "input swipe 640 620 640 220 260")
+                        time.sleep(1.4)
+                        nodes = _dismiss_upsell(ui())
+                        hit = _find(nodes, seg)
+                    if hit:
+                        print("[bdapp] %s 隔了 %d 秒才在列表里出现" % (seg, wait))
+                        break
+            if not hit:
                 print("[bdapp] 找不到 %s（当前目录 %s，列表 %s）"
                       % (seg, _header(nodes), _content(nodes)[:8]))
                 return None
@@ -490,7 +508,7 @@ def _sort_by_name(nodes):
 
     标题行右边那个「按修改时间排序」是排序按钮，点开是四个选项（修改时间 /
     文件名 / 类型 / 大小）。整套转存落地顺序是乱的，按时间排第 N 集不知道在第
-    几屏；剧集文件统一叫「剧名 第NN集」，按名称排位置就可预测（play 按 pos 翻页）。
+    几屏；剧集文件统一叫「第NN集」（放在剧名文件夹里），按名称排位置就可预测（play 按 pos 翻页）。
     已经是名称排序就什么都不做。
     """
     lab = [n for n in nodes if n[0].endswith("排序") and n[1] > 800]

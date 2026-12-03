@@ -318,37 +318,104 @@ def _share_list(shareid, uk, ck, d="/", root=False):
     return j.get("list") or []
 
 
-def _share_transfer(shareid, uk, fsids, dest, ck):
+def _share_transfer(shareid, uk, fsids, dest, ck, ret_task=False):
     """
-    转存到 dest，返回落地路径列表。
+    转存到 dest，返回落地路径列表（ret_task=True 时返回 (路径列表, 任务 id)）。
 
     必须带 async=1：同步模式下转存一个几十集的合集要几十秒，服务端直接回
     errno=4「请求超时」，看着像失败，其实未必转了 —— 异步版立刻返回 to 列表。
+    fsids 里放目录的 fs_id 就是整个目录转存（落地为 dest/<目录名>）。
     """
-    j = json.loads(_text(
-        "https://pan.baidu.com/share/transfer?shareid=%s&from=%s&bdstoken=%s"
-        "&channel=chunlei&web=1&app_id=250528&clienttype=0&async=1"
-        % (shareid, uk, bdstoken()),
-        {"fsidlist": json.dumps(fsids), "path": dest}, ck, timeout=90))
+    body = {"fsidlist": json.dumps(fsids), "path": dest}
+    # errno=4「请求超时，请稍后再试」多半是百度临时限流（实测 2026-12-03：同一目录
+    # 一分钟内连着转两次都报 4，隔一分钟再转 2 秒就成了），隔几秒重试，别把候选跳掉
+    for attempt in range(3):
+        url = ("https://pan.baidu.com/share/transfer?shareid=%s&from=%s&bdstoken=%s"
+               "&channel=chunlei&web=1&app_id=250528&clienttype=0&async=1" % (shareid, uk, bdstoken()))
+        j = json.loads(_text(url, body, ck, timeout=90))
+        if j.get("errno") != 4 or "已转存" in (j.get("show_msg") or ""):
+            break
+        print("[baidu] 转存 errno=4 限流，%d 秒后重试" % (8 * (attempt + 1)))
+        time.sleep(8 * (attempt + 1))
     code = j.get("errno")
     if code == 12:
         raise RuntimeError("转存要过验证码（风控）")
+    task = 0
+    try:
+        task = int((j.get("info") or [{}])[0].get("taskid") or 0)
+    except Exception:
+        task = 0
     if code != 0:
         msg = j.get("show_msg") or ""
         # 之前已经转过（比如同一天重播同一部）：不用报错，按已存在处理
         if code == 4 and "已转存" in msg:
-            return []
+            return ([], task) if ret_task else []
         raise RuntimeError("转存失败 errno=%s %s" % (code, msg))
-    return [x.get("to") for x in (j.get("extra", {}).get("list") or []) if x.get("to")]
+    to = [x.get("to") for x in (j.get("extra", {}).get("list") or []) if x.get("to")]
+    return (to, task) if ret_task else to
+
+
+def _task_wait(taskid, timeout=90, landed=None, expect=None):
+    """
+    等异步转存任务结束。整个目录转存后要改目录名，得等它搬完再改。
+
+    两条路任一满足就算完：taskquery 说 success/failed；或者 landed 目录里
+    该落地的（expect）都齐了、文件数连续三次没变。拿不到任务 id 也走得通。
+    超时返回 False，调用方照常往下走。
+    """
+    if not taskid and not landed:
+        time.sleep(3)
+        return True
+    url = ("https://pan.baidu.com/share/taskquery?taskid=%d&channel=chunlei&web=1"
+           "&app_id=250528&clienttype=0&bdstoken=%s" % (int(taskid or 0), bdstoken()))
+    deadline = time.time() + timeout
+    last, stable = -1, 0
+    while time.time() < deadline:
+        if taskid:
+            try:
+                j = json.loads(_text(url, None, cookie(), timeout=15))
+                sts = [str(t.get("status", "")).lower() for t in (j.get("list") or [])]
+                if sts and all(s in ("success", "failed", "fail") for s in sts):
+                    return True
+            except Exception:
+                pass
+        if landed:
+            try:
+                ls = _list(landed)
+                names = {x.get("server_filename") for x in ls}
+                if expect and not expect <= names:
+                    stable = 0
+                else:
+                    stable = stable + 1 if len(ls) == last else 0
+                    if stable >= 3:
+                        return True
+                last = len(ls)
+            except Exception:
+                pass
+        time.sleep(3)
+    print("[baidu] 等转存任务 %s 超时，继续" % taskid)
+    return False
+
+
+_DIR_INDEX = {}        # shareid -> {目录路径: 目录条目}，_share_videos 遍历时顺手记的
 
 
 def _share_videos(shareid, uk, ck, depth=2):
-    """分享里的视频文件（递归两层，「沙丘1-2/沙丘2.mkv」这种包一层目录很常见）。"""
+    """
+    分享里的视频文件（递归两层，「沙丘1-2/沙丘2.mkv」这种包一层目录很常见）。
+
+    顺手把经过的目录条目记进 _DIR_INDEX：整个目录转存要目录的 fs_id，而分享
+    列表里的 path 是**分享主自己网盘里的路径**（/网站资源转存/38211_xxx/剧名），
+    拿它去列上级目录会 errno=2 —— 上级目录不是这个分享的成员，分享根目录往往
+    直接就是那个剧名目录。所以只能在遍历时记，不能事后按路径去找。
+    """
     out = []
+    idx = _DIR_INDEX.setdefault(shareid, {})
 
     def walk(d, lvl):
         for f in _share_list(shareid, uk, ck, d, root=(lvl == 0)):
             if f.get("isdir"):
+                idx[(f.get("path") or d).rstrip("/")] = f
                 if lvl < depth:
                     walk(f.get("path") or d, lvl + 1)
                 continue
@@ -378,6 +445,28 @@ def _safe(name, limit=28):
     return s[:limit]
 
 
+_AD_RES = [
+    # 【公众号：小草新剧社】 [微信公众号xxx] (关注领取更多)
+    re.compile(r"[\s._\-]*[【\[（(]\s*(公众号|公眾號|公众|关注|訂閱|订阅|微信|WeChat|资源|福利|更多)"
+               r"[^】\]）)]*[】\]）)]", re.I),
+    re.compile(r"[\s._\-]*(公众号|公眾號)\s*[:：]?\s*[A-Za-z0-9_\u4e00-\u9fff]+"),
+    re.compile(r"[\s._\-]*(关注|订阅)[^。]{0,24}(获取|看|更多|领取)[^.]*"),
+]
+
+
+def _strip_ads(name):
+    """
+    去掉文件名/目录名里的公众号广告：「01 HD4K.265【微信公众号：小草新剧社】.mp4」
+    -> 「01 HD4K.265.mp4」。用户 2026-12-03：「文件名或者文件夹有那些公众号都是
+    广告的，都要重命名去掉」。
+    """
+    s = name or ""
+    for r in _AD_RES:
+        s = r.sub("", s)
+    s = re.sub(r"[\s._\-]+(\.[a-zA-Z0-9]{2,5})$", r"\1", s)     # 「xx .mp4」的空点
+    return s.strip(" .-_") or (name or "")
+
+
 def _nice_name(title, ep_name, ep, series=False):
     """
     把 `89.[].mp4` 这种没头没脑的名字换成看得懂的名字。
@@ -390,7 +479,14 @@ def _nice_name(title, ep_name, ep, series=False):
     m = re.search(r"(\.[a-zA-Z0-9]{2,5})$", ep_name or "")
     if m:
         ext = m.group(1).lower()
-    bad = not re.search(r"[\u4e00-\u9fa5]", ep_name or "") or not ep_name
+    if not ep_name:
+        return "%s%s" % (title, ext or ".mp4")
+    clean = _strip_ads(ep_name)
+    if clean != ep_name:
+        if re.search(r"[\u4e00-\u9fa5]", clean):
+            return clean                     # 「沙丘2【公众号xx】.mp4」-> 「沙丘2.mp4」
+        ep_name = clean                      # 去完广告没名字了，下面按片名改
+    bad = not re.search(r"[\u4e00-\u9fa5]", ep_name or "")
     if not bad:
         return ep_name
     if not series:
@@ -646,18 +742,16 @@ def ensure(sid, pwd="", ep=0, title="", series=None, aliases=None, trust=False):
 
     几个关键决定：
 
-    1. 剧集整套转存（用户 2026-12-03：「电视剧要保存整个文件夹，而不是一集」）：
-       先转当前要看的这一集让它马上能播，剩下的集数在后台一起转进同一个目录，
-       「下一集」就不用再等转存。只转 `_pick` 同一个候选池（有 1080 就只转 1080，
-       不把 4K 也搬一份）。
-    2. 落 /2026/12/02/沙丘2.mp4：**视频必须直接躺在日期目录里，不能套片名
-       子目录**。这个 App 只显示「直接含视频文件」的目录：04 层是
-       2026/12/02/片名/xxx.mp4 时，2026/12 被判成空目录，连 02 都不显示，
-       表现就是「根目录空了、找不到文件」。平铺一层后 2026 -> 12 -> 02
-       每一层都直接有视频，才引得下去。
-       名字靠 `_nice_name` 带上片名/集号，所以平铺也不会认不出来。
-    3. 名字没意义就改名成「剧名 第NN集」——分享里的文件名常常是 89.[].mp4，
-       既不知道是哪部剧，也不像集号（那是第 89 个文件，不是第 89 集）。
+    1. 剧集一部剧一个文件夹（用户 2026-12-03：「没有保存到狂飙这个文件夹，
+       存到 03 很乱；可以整个文件夹转存吗」）：分享里装这部剧的目录整个转存到
+       日期目录，落地成 /2026/12/03/狂飙/，里面是 第NN集.ext。细节见 _ensure_series。
+    2. 电影直接落 /2026/12/03/沙丘2.mp4，不建文件夹：一个文件没什么好装的，
+       少进一层 App 也快几秒。
+       以前这里写过「视频必须直接躺在日期目录里，不能套子目录，App 只显示
+       直接含视频的目录」—— 实测（2026-12-03）那是列表缓存没下拉刷新造成的
+       误判：03 里全是文件夹时，12 照样显示 03，一路能点进去。
+    3. 名字没意义就改名：电影改成片名，剧集改成「第NN集」—— 分享里的文件名
+       常常是 89.[].mp4，既不知道是哪部剧，也不像集号。
     4. 走网页版 /share/transfer，不用 bdpan CLI：CLI 被授权死在 /apps/bdpan
        里，写不了根目录的 /2026/12/02。
     """
@@ -685,7 +779,7 @@ def ensure(sid, pwd="", ep=0, title="", series=None, aliases=None, trust=False):
     _mkdir(dest)
     _sweep_junk(_dir_of(dest), base)
     if series:
-        return _ensure_series(shareid, uk, ck, files, ep, title or base, dest)
+        return _ensure_series(shareid, uk, ck, files, ep, base, dest)   # base = _safe(片名)，当文件夹名
     return _ensure_movie(shareid, uk, ck, f, name, ep, title, dest)
 
 
@@ -722,90 +816,237 @@ def _ensure_movie(shareid, uk, ck, f, name, ep, title, dest):
     return out
 
 
-def _ep_name(title, no, ext):
-    """剧集统一命名：剧名 第NN集.ext。列表按文件名排序后，第 N 集就排在第 N 个。"""
-    return "%s 第%02d集%s" % (title, no, ext or ".mp4")
+def _ep_name(no, ext):
+    """剧集文件统一命名：第NN集.ext。放在「剧名」文件夹里，文件名不用再带剧名。"""
+    return "第%02d集%s" % (no, ext or ".mp4")
+
+
+def _eps_in(path):
+    """目录里的集数 -> [(集号, 文件)]，按集号排好；目录不存在返回 None。"""
+    try:
+        ls = _list(path)
+    except Exception:
+        return None
+    out = []
+    for x in ls:
+        if x.get("isdir"):
+            continue
+        n = _ep_no(x.get("server_filename") or "")
+        if n > 0:
+            out.append((n, x))
+    out.sort(key=lambda t: (t[0], t[1].get("size") or 0))
+    return out
+
+
+def _share_entry(shareid, uk, ck, d):
+    """
+    分享里某个目录的条目（整个目录转存要它的 fs_id）。
+    先查 _share_videos 遍历时记下的；没记到再按上级目录列一次（分享根目录直接
+    就是剧名目录时上级目录列不出来，见 _share_videos）。
+    """
+    d = ("/" + (d or "").strip("/")).rstrip("/")
+    if d == "/":
+        return None
+    f = _DIR_INDEX.get(shareid, {}).get(d)
+    if f:
+        return f
+    parent, base = d.rsplit("/", 1)
+    for x in _share_list(shareid, uk, ck, parent or "/", root=(not parent)):
+        if (x.get("server_filename") or "") == base:
+            return x
+    return None
 
 
 def _ensure_series(shareid, uk, ck, files, ep, title, dest):
     """
-    剧集：整套转存进同一个日期目录，全部改名成「剧名 第NN集」，换集不再转存。
+    剧集：一部剧一个文件夹 dest/<剧名>/，里面是 第NN集.ext，换集不再转存。
 
-    用户 2026-12-03：「电视剧要保存整个文件夹，而不是一集」。做法：
-    1. 一次把候选池里所有集转进来（async，服务端复制，几十秒内陆续落地）；
-    2. 只等当前要看的这一集落地（最多 90 秒），马上改名交给 App 去点；
-    3. 其余的集数在后台陆续落地，落地一个改一个名（_rename_rest）。
-    为什么要统一改名：App 列表默认按时间排序，整套落地顺序是乱的（实测
-    09、81、03、84…），第 N 集根本不知道在第几屏；全部改成「剧名 第NN集」
-    再按文件名排序，位置就是可预测的（baidu_app.play 按位置翻页）。
+    用户 2026-12-03：「没有保存到狂飙这个文件夹，存到 03，很乱；转存的时候可以
+    整个文件夹转存吗」。做法：
+    1. 分享里这部剧的集数都在同一个子目录里，而且那个目录里没有别的片
+       → 那个目录**整个转存**到 dest（一次 API 调用），落地成 dest/<分享里的
+       目录名>，搬完再把目录改成剧名。目录里还有别的东西（大合集）或集数
+       直接躺在分享根目录 → 建 dest/<剧名>/，只把这部剧的集数一次转进去。
+    2. 只等当前要看的这一集落地，改成「第NN集」交给 App 去点；
+    3. 其余集数后台落地后一次批量改成「第NN集」。
+
+    能套文件夹是实测过的（2026-12-03）：App 里 2026 -> 12 -> 03 -> 狂飙 -> 第01集
+    一路能进，03 里全是文件夹、没有一个平铺视频时也照样显示。
     """
     pool, _n = _pool(files)
     f = _pick(files, ep)
     name = f.get("server_filename") or ""
     no = _ep_no(name) or (ep if ep > 0 else 1)
     ext = os.path.splitext(name)[1].lower()
-    want = _ep_name(title, no, ext)
-    listing = _list(dest)
-    out = None
-    for x in listing:
-        if not x.get("isdir") and (x.get("server_filename") or "") == want:
-            out = x
-            break
+    want = _ep_name(no, ext)
+    tdir = dest + "/" + title
 
-    if out is None:
-        have = {(x.get("server_filename") or "") for x in listing}
+    # 这部剧的文件夹已经在了（同一天再点 / 换集没走预检）：看这一集在不在
+    eps = _eps_in(tdir)
+    if eps is not None:
+        for n_, x in eps:
+            if n_ == no:
+                return x
+
+    # 整个目录转存：集数都在同一个子目录里，且目录里的视频全都是这部剧的
+    whole = None
+    parents = {_dir_of(g.get("path") or "") for g in pool}
+    if eps is None and len(parents) == 1 and list(parents)[0] not in ("", "/"):
+        folder = list(parents)[0]
+        try:
+            entry = _share_entry(shareid, uk, ck, folder)
+            inside = [v for v in _share_list(shareid, uk, ck, folder)
+                      if not v.get("isdir")
+                      and (v.get("server_filename") or "").lower().endswith(VIDEO_EXT)]
+            if entry and all(v.get("fs_id") in {g.get("fs_id") for g in files} for v in inside):
+                whole = entry
+        except Exception as e:
+            print("[baidu] 看分享目录失败，按集数转: %s" % e)
+
+    landed = tdir
+    task = 0
+    if whole is not None:
+        gb = sum((v.get("size") or 0) for v in inside) / 1e9
+        to, task = _share_transfer(shareid, uk, [whole["fs_id"]], dest, ck, ret_task=True)
+        landed = (to[0] if to else dest + "/" + whole["server_filename"]).rstrip("/")
+        print("[baidu] 整个目录转存：%s（%d 个文件 %.1fGB）-> %s"
+              % (whole["server_filename"][:40], len(inside), gb, landed))
+    else:
+        have = {x.get("server_filename") for x in (eps and _list(tdir) or [])}
         rest = [g for g in pool if (g.get("server_filename") or "") not in have]
-        if rest:
-            gb = sum(g.get("size") or 0 for g in rest) / 1e9
-            print("[baidu] 剧集整套转存：%d 个文件 %.1fGB" % (len(rest), gb))
-            _share_transfer(shareid, uk, [g["fs_id"] for g in rest], dest, ck)
-        # 异步转存：等当前这集落地（按原名找）
-        deadline = time.time() + 90
-        while time.time() < deadline:
-            cand = [x for x in _list(dest) if not x.get("isdir")
-                    and (x.get("server_filename") or "") == name]
-            if cand:
-                out = cand[0]
-                break
-            time.sleep(4)
-        if out is None:
+        if not rest:
             raise RuntimeError("转存没落下文件 %s" % name)
+        _mkdir(tdir)
+        gb = sum(g.get("size") or 0 for g in rest) / 1e9
+        print("[baidu] 剧集整套转存：%d 个文件 %.1fGB -> %s" % (len(rest), gb, tdir))
+        _share_transfer(shareid, uk, [g["fs_id"] for g in rest], tdir, ck)
+
+    # 异步转存：等当前这集落地（按原名找）
+    deadline = time.time() + (120 if whole is not None else 90)
+    out = None
+    while time.time() < deadline:
+        for n_, x in (_eps_in(landed) or []):
+            if (x.get("server_filename") or "") == name:
+                out = x
+                break
+        if out is not None:
+            break
+        time.sleep(4)
+    if out is None:
+        raise RuntimeError("转存没落下文件 %s" % name)
+
+    # 分享里的目录名不是剧名（「狂飙43集全」「[国产剧]狂飙」）：等它搬完改成剧名
+    # 后台改名等「其余集数都落地」：当前这集已经单独改过名了，不能算在里面
+    expect = {(g.get("server_filename") or "") for g in pool} - {name}
+    if whole is not None and _norm(whole["server_filename"]) != _norm(title):
+        # 目录转存是同步的（响应里没有任务 id，回来时文件就全在）；只有拿到任务 id 才需要等
+        if task:
+            _task_wait(task, landed=landed, expect=expect)
+        else:
+            time.sleep(1.5)
+        for x in _list(dest):
+            if x.get("isdir") and (x.get("path") or "").rstrip("/") == landed:
+                if _rename(x["fs_id"], x["path"], title):
+                    print("[baidu] 目录改名 %s -> %s" % (x["server_filename"], title))
+                    landed = tdir
+                    out["path"] = landed + "/" + name
+                break
+
+    if (out.get("server_filename") or "") != want and out.get("fs_id"):
         if _rename(out["fs_id"], out["path"], want):
-            out["path"] = dest + "/" + want
+            out["path"] = landed + "/" + want
             out["server_filename"] = want
             print("[baidu] 改名 %s -> %s" % (name, want))
+    if (out.get("path") or "").rsplit("/", 1)[0] != landed:
+        out["path"] = landed + "/" + (out.get("server_filename") or name)
 
-    _rename_rest(pool, dest, title, out.get("fs_id"))
+    _rename_rest(landed, expect, out.get("fs_id"))
     return out
 
 
-def _rename_rest(pool, dest, title, skip_id):
-    """后台：整套里其余集数每落地一个就改成「剧名 第NN集」。失败只记日志。"""
+def _ep_rows(ls, skip_id):
+    """
+    目录里哪些文件该改成「第NN集.ext」-> [(fs_id, 路径, 新名字)]。
+
+    已经叫 第NN集 的不动；集号抠不出来的不动；同一集有两个文件（1080 和 4K
+    都在）改名会撞名，也不动 —— 真正要看的那一集上面已经单独改过了。
+    """
+    rows, seen = [], {}
+    for x in ls:
+        if x.get("isdir") or x.get("fs_id") == skip_id:
+            continue
+        nm = x.get("server_filename") or ""
+        if re.match(r"^第\d{1,3}集\.[a-zA-Z0-9]{2,5}$", nm):
+            continue
+        n = _ep_no(nm)
+        if n <= 0:
+            # 集号认不出来（片头/花絮）：带公众号广告的也要去掉
+            clean = _strip_ads(nm)
+            if clean != nm and clean.lower().endswith(VIDEO_EXT):
+                rows.append((x["fs_id"], x["path"], clean))
+            continue
+        seen.setdefault(n, []).append(x)
+    for n, xs in seen.items():
+        if len(xs) == 1:
+            x = xs[0]
+            rows.append((x["fs_id"], x["path"], _ep_name(n, os.path.splitext(x["server_filename"])[1].lower())))
+    return rows
+
+
+def _rename_rest(tdir, expect, skip_id):
+    """后台：文件夹里其余集数落地后一次批量改成「第NN集」。失败只记日志。"""
     def run():
         try:
-            pending = {(g.get("server_filename") or ""): g for g in pool
-                       if g.get("fs_id") != skip_id}
-            deadline = time.time() + 600
-            done = 0
-            while pending and time.time() < deadline:
-                for x in _list(dest):
-                    nm = x.get("server_filename") or ""
-                    if x.get("isdir") or nm not in pending:
-                        continue
-                    pending.pop(nm)
-                    n = _ep_no(nm)
-                    if n <= 0:
-                        continue
-                    new = _ep_name(title, n, os.path.splitext(nm)[1].lower())
-                    if _rename(x["fs_id"], x["path"], new):
-                        done += 1
-                if pending:
-                    time.sleep(8)
-            print("[baidu] 整套改名完成 %d 个，未落地 %d 个" % (done, len(pending)))
+            deadline = time.time() + 900
+            last, stable = -1, 0
+            ls = []
+            while time.time() < deadline:
+                ls = [x for x in _list(tdir) if not x.get("isdir")]
+                names = {x.get("server_filename") for x in ls}
+                if expect and not expect <= names:
+                    stable = 0                     # 该落地的还没齐，接着等
+                else:
+                    stable = stable + 1 if len(ls) == last else 0
+                    if stable >= 2:
+                        break                     # 列表两次没变，搬完了
+                last = len(ls)
+                time.sleep(6)
+            rows = _ep_rows(ls, skip_id)
+            if rows and _rename_many(rows):
+                print("[baidu] 整套改名完成 %d 个" % len(rows))
+            else:
+                print("[baidu] 没有要改名的（已落地 %d 个）" % len(ls))
         except Exception as e:
             print("[baidu] 整套改名中断（不影响已改的）: %s" % e)
 
     threading.Thread(target=run, daemon=True).start()
+
+
+def _move(items, dest, timeout=90):
+    """
+    批量移动/改名：items=[(源路径, 新名字)]，全部挪进 dest 目录。
+    一次 API 调用搬一批，然后轮询 dest 等它们都出现。
+
+    用途：以前平铺在日期目录里的「剧名 第NN集.mp4」整理进「剧名」文件夹；
+    整套转存落地后把集数归置（极少用到，主要给手动整理）。
+    """
+    tok = bdstoken()
+    fl = [{"path": p, "dest": dest, "newname": n or ""} for p, n in items]
+    j = _jpost("https://pan.baidu.com/api/filemanager?opera=move&async=1&onnest=fail"
+               "&channel=chunlei&web=1&app_id=250528&clienttype=0&bdstoken=" + tok,
+               {"filelist": json.dumps(fl), "bdstoken": tok}, timeout=60)
+    if j.get("errno") != 0:
+        print("[baidu] 移动失败 errno=%s %s" % (j.get("errno"), j.get("show_msg") or ""))
+        return False
+    want = {(n or p.rsplit("/", 1)[-1]) for p, n in items}
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        have = {(x.get("server_filename") or "") for x in _list(dest)}
+        if want <= have:
+            return True
+        time.sleep(3)
+    print("[baidu] 移动超时：还差 %d 个" % len(want - have))
+    return False
 
 
 def _rename(fsid, path, newname):
@@ -815,6 +1056,23 @@ def _rename(fsid, path, newname):
                {"filelist": json.dumps([{"id": fsid, "path": path, "newname": newname}]),
                 "bdstoken": tok})
     return j.get("errno") == 0
+
+
+def _rename_many(rows):
+    """批量改名（一次 API 调用）：rows=[(fs_id, 当前路径, 新名字)]。返回 errno==0。"""
+    if not rows:
+        return True
+    tok = bdstoken()
+    fl = [{"id": i, "path": p, "newname": n} for i, p, n in rows]
+    r = None
+    for i in range(0, len(fl), 100):          # 接口一次最多 100 条左右，分批
+        r = _jpost("https://pan.baidu.com/api/filemanager?opera=rename&async=1&channel=chunlei"
+                   "&web=1&app_id=250528&clienttype=0&bdstoken=" + tok,
+                   {"filelist": json.dumps(fl[i:i + 100]), "bdstoken": tok}, timeout=40)
+        if r.get("errno") != 0:
+            print("[baidu] 批量改名失败 errno=%s" % r.get("errno"))
+            return False
+    return True
 
 
 def _videos(path, depth=0):
@@ -1159,34 +1417,52 @@ def _local_hit(title, ep, series):
     """
     最近几天的目录里已经有这部片/这一集，就直接返回它，不再碰分享链接。
 
-    剧集：整套转存之后每一集都在网盘里了，换集根本不需要再搜分享、再列分享、
-    再转存。文件名统一是「剧名 第NN集」，ep=0 取集号最小的那个。
+    剧集：一部剧一个文件夹 /2026/12/03/狂飙/，里面是 第NN集.ext（老版本平铺在
+    日期目录里的「剧名 第NN集.ext」也认）。整套转存之后每一集都在网盘里了，
+    换集根本不需要再搜分享、再列分享、再转存。
     电影：只认文件名（去扩展名）正好等于片名的，避免「沙丘」误匹配「沙丘2」。
     找不到返回 None，交给正常流程。
     """
     if not title:
         return None
     base = _safe(title)
+
+    def pick_eps(have):
+        have.sort(key=lambda t: (t[0], t[1].get("size") or 0))
+        w = ep if ep > 0 else have[0][0]
+        for no, x in have:
+            if no == w:
+                return x
+        return None
+
     try:
         for d in _recent_dirs():
-            have = []
-            for x in _list(d):
-                n = x.get("server_filename") or ""
-                if x.get("isdir"):
-                    continue
-                if series:
-                    if not n.startswith(base):
+            ls = _list(d)
+            if series is not False:
+                # 新布局：<日期>/剧名/第NN集.ext
+                for x in ls:
+                    if x.get("isdir") and _norm(x.get("server_filename")) == _norm(title):
+                        eps = _eps_in(x["path"])
+                        hit = pick_eps(eps) if eps else None
+                        if hit is not None:
+                            return hit
+                # 老布局：平铺的「剧名 第NN集.ext」
+                have = []
+                for x in ls:
+                    n = x.get("server_filename") or ""
+                    if x.get("isdir") or not n.startswith(base):
                         continue
                     m = _EP_FILE.search(n[len(base):])
                     if m:
                         have.append((int(m.group(1)), x))
-                elif n.rsplit(".", 1)[0] == title:
-                    return x
-            if series and have:
-                have.sort(key=lambda t: t[0])
-                want = ep if ep > 0 else have[0][0]
-                for no, x in have:
-                    if no == want:
+                if have:
+                    hit = pick_eps(have)
+                    if hit is not None:
+                        return hit
+            if series is not True:
+                for x in ls:
+                    if not x.get("isdir") and \
+                            (x.get("server_filename") or "").rsplit(".", 1)[0] == title:
                         return x
     except Exception as e:
         print("[baidu] 本地预检失败（忽略）: %s" % e)
