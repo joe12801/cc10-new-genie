@@ -2226,7 +2226,12 @@ public class AssistantService extends Service {
         boolean resume = !pause && (t.contains("继续") || t.contains("接着") || t.contains("恢复"));
         boolean ff = t.contains("快进") || t.contains("前进") || t.contains("下一段");
         boolean rw = t.contains("快退") || t.contains("后退") || t.contains("上一段");
-        if (!(exitWord || backWord || pause || resume || ff || rw)) return false;
+        // 换集：只有随身听书认（media_session 的 NEXT/PREVIOUS 动作实测能把
+        // 第1集切到第2集，见 2026-12-04 的 dumpsys）。别的 App 不在这里接，
+        // 让后面的短剧 / 影视逻辑照旧走（红果的「下一集」是 TvActivity.skipEpisode）。
+        boolean epNext = t.contains("下一集") || t.contains("下集") || t.contains("下一章");
+        boolean epPrev = !epNext && (t.contains("上一集") || t.contains("上集") || t.contains("上一章"));
+        if (!(exitWord || backWord || pause || resume || ff || rw || epNext || epPrev)) return false;
         if (t.contains("音量") || t.contains("声音") || t.contains("电视") || t.contains("蓝牙")
                 || t.contains("网络") || t.contains("音乐")) return false;
 
@@ -2246,6 +2251,22 @@ public class AssistantService extends Service {
             CharSequence l = getPackageManager().getApplicationLabel(ai);
             if (l != null && l.length() > 0) label = l.toString();
         } catch (Exception ignored) {}
+
+        if (epNext || epPrev) {
+            // 只有随身听书走媒体键换集；别的 App 原样交给后面的专用逻辑
+            if (!"com.wang.ssts".equals(pkg)) return false;
+            int key = epNext ? 87 : 88;        // KEYCODE_MEDIA_NEXT / MEDIA_PREVIOUS
+            sh("su -c input keyevent " + key);
+            Log.i(TAG, "ssts " + (epNext ? "next" : "prev") + " by voice -> " + pkg);
+            say(epNext ? "下一集。" : "上一集。");
+            return true;
+        }
+
+        // ssts 在前台时，「继续听 三体」这种带书名的要留给网盘听书那条，
+        // 只有光秃秃的「继续 / 继续听」才是把 ssts 里停下的那集接着放
+        if (resume && "com.wang.ssts".equals(pkg)
+                && (t.contains("听书") || t.contains("有声") || t.contains("评书")
+                    || t.contains("相声") || t.contains("播客"))) return false;
 
         if (backWord) {
             Log.i(TAG, "app back by voice: " + pkg);
@@ -2273,7 +2294,10 @@ public class AssistantService extends Service {
         // 媒体键用 su 发：普通 App 身份跑 input 会因没有 INJECT_EVENTS 失败
         sh("su -c input keyevent " + code);
         Log.i(TAG, "app key " + code + " (" + act + ") -> " + pkg);
-        say(act + "。");
+        // 随身听书没有暴露 FF/REW 动作（session 的 custom action 只有「快退 15 秒」），
+        // 发 90/89 实测进度不动，别嘴上说「快进」了实际没反应
+        if ((ff || rw) && "com.wang.ssts".equals(pkg)) say("随身听书只能整集跳，要换集说下一集。");
+        else say(act + "。");
         return true;
     }
 
@@ -4414,7 +4438,10 @@ public class AssistantService extends Service {
         JSONObject j = new JSONObject(body);
         if (!j.optBoolean("ok")) {
             Log.i(TAG, "audio miss: " + j.optString("msg"));
-            speak(book + "在网盘里没找到音频。");
+            // 网盘里没有这本书：直接把人送到随身听书（它自带 39 个源的聚合搜索），
+            // 别只回一句「没找到」然后让用户自己去翻 App
+            speak(book + "网盘里没有，我打开随身听书，你在里面搜一下。");
+            try { openTarget("com.wang.ssts", "随身听书"); } catch (Exception ignored) {}
             return;
         }
         String realBook = j.optString("book", book);
