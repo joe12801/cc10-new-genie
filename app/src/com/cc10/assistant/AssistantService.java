@@ -1509,8 +1509,9 @@ public class AssistantService extends Service {
                 if (isVolumeControl(text)) { awaitingOfficial = false; doVolumeControl(text); return; }
                 // 「打开XX」：只有后面跟着认识的应用名才接，不会抢点播 / 闲聊
                 if (handleAppOpen(text)) { awaitingOfficial = false; return; }
-                // 「听到哪了 / 第几集了」：查询类，必须排在控制类前面 ——
-                // 「播到第几集」里带「第几集」，别被后面的换集逻辑当成换集
+                // 「听到哪了 / 第几集了」：查询类，先接住再谈控制 ——
+                // 落到后面就会被 LLM 判成闲聊（实测回「我这边没在播放什么」），
+                // 也会和电影控制里的「跳到第几集」抢话
                 if (nowPlayingQuery(text)) { awaitingOfficial = false; return; }
                 if (quarkAppControl(text)) { awaitingOfficial = false; return; }
                 if (genericAppControl(text)) { awaitingOfficial = false; return; }
@@ -2248,8 +2249,9 @@ public class AssistantService extends Service {
      * 精灵自己的音乐会话也长这样（description=光辉岁月, BEYOND），
      * 所以这个函数对任何有 MediaSession 的 App 都成立，不只是听书。
      *
-     * 优先级说明：必须排在控制类前面。以前「播到第几集了」会被 genericAppControl
-     * 的 epNext 分支当成「换集」直接切下一集，问一句反而跳集了。
+     * 优先级说明：插在开 App 之后、控制类之前。第一次实测没接住时它落到了 LLM，
+     * 回了一句「我这边没在播放什么」；而电影控制那边「跳到第几集」是真的换集，
+     * 先把查询接住，控制词才不会互相抢。
      */
     boolean nowPlayingQuery(String t) {
         if (t == null || t.length() > 16) return false;
