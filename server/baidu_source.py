@@ -567,6 +567,25 @@ def _query_variants(title):
     return out
 
 
+def _collection_part(title):
+    """
+    续集片名 -> (系列名, 第几部)；不是续集返回 ("", 0)。
+
+    用于「终结者3」精确搜索没有结果时，最后改搜「终结者」找 1-6 部合集。
+    只认结尾明确的 2~9（含「第三部 / Ⅲ」），不认 1，也不动「一九四二」
+    「二十二」这种数字本来就是片名/年份的情况。
+    """
+    t = (title or "").strip()
+    m = re.search(r"(?:第\s*)?([2-9二三四五六七八九ⅡⅢⅣⅤⅥ])\s*部?$", t)
+    if not m:
+        return "", 0
+    base = t[:m.start()].strip()
+    if len(base) < 2 or re.search(r"[零一二三四五六七八九十百千万第]$", base):
+        return "", 0
+    d = _CN_DIGIT.get(m.group(1), m.group(1))
+    return base, int(d)
+
+
 def _norm(s):
     """片名/文件名归一化：小写、去空白和标点、结尾的中文数字/罗马数字转阿拉伯数字。
 
@@ -817,6 +836,14 @@ def ensure(sid, pwd="", ep=0, title="", series=None, aliases=None, trust=False):
     by_llm = series is not None
     if series is None:
         series = _is_series(files)
+    # 大模型明确说是电影、片名又带续集号，而分享里是 1~6 部编号文件：
+    # 这是系列合集，不能按普通电影随便挑一个最小的（会把第 1 部当第 3 部播）。
+    coll_base, coll_no = _collection_part(title)
+    if series is False and coll_no and len({n for n, _f in _pool(files)[1]}) >= 2:
+        dest = save_dir()
+        _mkdir(dest)
+        _sweep_junk(_dir_of(dest), _safe(title or coll_base))
+        return _ensure_collection(shareid, uk, ck, files, title, dest)
     f = _pick(files, ep)
     name = f.get("server_filename") or ""
     base = _safe(title or _dir_of(name))
@@ -861,6 +888,78 @@ def _ensure_movie(shareid, uk, ck, f, name, ep, title, dest):
         out["path"] = _dir_of(out["path"]) + "/" + want
         out["server_filename"] = want
         print("[baidu] 改名 -> %s" % want)
+    return out
+
+
+def _ensure_collection(shareid, uk, ck, files, title, dest):
+    """
+    系列电影合集：全部转存到 dest/<系列名>/，再按续集号选要看的部。
+
+    「终结者3」精确搜索常常没有结果，搜「终结者」却有 1-6 部合集，文件只叫
+    1.1984.mp4 ... 6.2019.mp4。这里六部一次转存，文件名统一成 终结者1.mp4
+    ... 终结者6.mp4；本次返回第 3 部。下次点第 4 部由 _local_hit 直接命中。
+    """
+    base, no = _collection_part(title)
+    numbered = [(n, f) for n, f in _pool(files)[1]]
+    exact = [f for n, f in numbered if n == no]
+    if not exact:
+        raise RuntimeError("系列合集里没有第%d部" % no)
+    f = _pick(exact)
+    name = f.get("server_filename") or ""
+    ext = os.path.splitext(name)[1].lower() or ".mp4"
+    tdir = dest + "/" + _safe(base)
+    want = _safe(title) + ext
+
+    try:
+        existing = [x for x in _list(tdir) if not x.get("isdir")]
+    except Exception:
+        existing = None
+    out = None
+    if existing is not None:
+        for x in existing:
+            if (x.get("server_filename") or "") == want:
+                out = x
+                break
+        if out is None:
+            print("[baidu] 合集文件夹已在，但缺第%d部，补齐" % no)
+
+    if out is None:
+        _mkdir(tdir)
+        have = {x.get("server_filename") for x in (existing or [])}
+        rest = []
+        for g in files:
+            nm = g.get("server_filename") or ""
+            n = _ep_no(nm)
+            renamed = "%s%d%s" % (base, n, os.path.splitext(nm)[1].lower() or ".mp4") if n else ""
+            # 已经按「终结者3.mp4」改名的，也算已保存；否则会因为它原来的
+            # 「3.2003.mp4」不在列表里，点第 4 部时又把第 3 部转一遍。
+            if nm not in have and (not renamed or renamed not in have):
+                rest.append(g)
+        gb = sum(g.get("size") or 0 for g in rest) / 1e9
+        print("[baidu] 系列合集整套转存：%d 个文件 %.1fGB -> %s（本次看第%d部）"
+              % (len(rest), gb, tdir, no))
+        if rest:
+            _share_transfer(shareid, uk, [g["fs_id"] for g in rest], tdir, ck)
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            for x in _list(tdir):
+                if not x.get("isdir") and (x.get("server_filename") or "") in (name, want):
+                    out = x
+                    break
+            if out is not None:
+                break
+            time.sleep(4)
+    if out is None:
+        raise RuntimeError("合集转存没落下第%d部 %s" % (no, name))
+
+    if (out.get("server_filename") or "") != want and out.get("fs_id"):
+        if _rename(out["fs_id"], out["path"], want):
+            out["path"] = tdir + "/" + want
+            out["server_filename"] = want
+            print("[baidu] 合集选片改名 %s -> %s" % (name, want))
+    _rename_collection_rest(tdir, base,
+                            {(g.get("server_filename") or "") for g in files} - {name},
+                            out.get("fs_id"))
     return out
 
 
@@ -1066,6 +1165,68 @@ def _rename_rest(tdir, expect, skip_id):
                 print("[baidu] 没有要改名的（已落地 %d 个）" % len(ls))
         except Exception as e:
             print("[baidu] 整套改名中断（不影响已改的）: %s" % e)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _collection_rows(ls, base, skip_id):
+    """合集文件改名：3.2003.mp4 -> 终结者3.mp4；同一部的多个版本不强行撞名。"""
+    rows, seen = [], {}
+    existing = {x.get("server_filename") for x in ls if not x.get("isdir")}
+    for x in ls:
+        if x.get("isdir") or x.get("fs_id") == skip_id:
+            continue
+        nm = x.get("server_filename") or ""
+        n = _ep_no(nm)
+        if n > 0:
+            seen.setdefault(n, []).append(x)
+    for n, xs in seen.items():
+        if len(xs) != 1:
+            continue
+        x = xs[0]
+        nm = x.get("server_filename") or ""
+        want = "%s%d%s" % (base, n, os.path.splitext(nm)[1].lower() or ".mp4")
+        # 目标名已经存在说明这一部改过了；剩下的同名原件是重复转存，不能再
+        # 把它 rename 到同一个名字（百度会 errno=12，整批都可能失败）。
+        if nm != want and want not in existing:
+            rows.append((x["fs_id"], x["path"], want))
+    return rows
+
+
+def _rename_collection_rest(tdir, base, expect, skip_id):
+    """合集其余各部改名；已落地就同步改，异步任务才放后台等。"""
+    try:
+        ls = [x for x in _list(tdir) if not x.get("isdir")]
+        names = {x.get("server_filename") for x in ls}
+        if not expect or expect <= names:
+            rows = _collection_rows(ls, base, skip_id)
+            if rows and _rename_many(rows):
+                print("[baidu] 合集整套改名完成 %d 个" % len(rows))
+            return
+    except Exception as e:
+        print("[baidu] 合集立即改名失败，转后台等: %s" % e)
+
+    def run():
+        try:
+            deadline = time.time() + 900
+            last, stable = -1, 0
+            ls = []
+            while time.time() < deadline:
+                ls = [x for x in _list(tdir) if not x.get("isdir")]
+                names = {x.get("server_filename") for x in ls}
+                if expect and not expect <= names:
+                    stable = 0
+                else:
+                    stable = stable + 1 if len(ls) == last else 0
+                    if stable >= 2:
+                        break
+                last = len(ls)
+                time.sleep(6)
+            rows = _collection_rows(ls, base, skip_id)
+            if rows and _rename_many(rows):
+                print("[baidu] 合集整套改名完成 %d 个" % len(rows))
+        except Exception as e:
+            print("[baidu] 合集整套改名中断（不影响当前部）: %s" % e)
 
     threading.Thread(target=run, daemon=True).start()
 
@@ -1487,6 +1648,7 @@ def _local_hit(title, ep, series):
     if not title:
         return None
     base = _safe(title)
+    coll_base, coll_no = _collection_part(title)
 
     def pick_eps(have):
         have.sort(key=lambda t: (t[0], t[1].get("size") or 0))
@@ -1525,6 +1687,20 @@ def _local_hit(title, ep, series):
                     if not x.get("isdir") and \
                             (x.get("server_filename") or "").rsplit(".", 1)[0] == title:
                         return x
+                # 系列电影合集：<日期>/终结者/终结者3.mp4。只认完整片名，
+                # 不把同名剧集文件夹里的「第03集」误当成某系列第 3 部电影。
+                if coll_no:
+                    for x in ls:
+                        if not x.get("isdir") or _norm(x.get("server_filename")) != _norm(coll_base):
+                            continue
+                        try:
+                            inside = _list(x["path"])
+                        except Exception:
+                            continue
+                        for g in inside:
+                            if not g.get("isdir") and \
+                                    (g.get("server_filename") or "").rsplit(".", 1)[0] == title:
+                                return g
     except Exception as e:
         print("[baidu] 本地预检失败（忽略）: %s" % e)
     return None
@@ -1572,7 +1748,7 @@ def search(title, year=None, limit=1, max_probe=4, host="", ep=0, series=None, l
             # 先按片名搜聚合接口；一条候选都没有再换数字写法（长津湖二 -> 长津湖2），
             # 再拿别名（英文名/正式续集名）搜一次
             qterms = []
-            for term in [title] + _query_variants(title) + list(aliases or []):
+            for term in [title] + _query_variants(title) + list(aliases or []) + [_collection_part(title)[0]]:
                 if term and term not in qterms:
                     qterms.append(term)
             got = []
@@ -1585,7 +1761,8 @@ def search(title, year=None, limit=1, max_probe=4, host="", ep=0, series=None, l
                 if got:
                     break
             for c in got:
-                terms = [title] + [a for a in (aliases or []) if a]
+                c["_query"] = term
+                terms = [title] + [a for a in (aliases or []) if a] + [term]
                 c["score"] = max([_rank(c, t) for t in terms] or [0])
                 c["trust"] = any(_tight(c, t) for t in terms)
             got.sort(key=lambda x: -x["score"])
@@ -1647,7 +1824,7 @@ def probe(title, aliases=None, limit=6):
     res = []
     seen = set()
     qterms = []
-    for term in [title] + _query_variants(title) + list(aliases or []):
+    for term in [title] + _query_variants(title) + list(aliases or []) + [_collection_part(title)[0]]:
         if term and term not in qterms:
             qterms.append(term)
     for term in qterms:
@@ -1655,7 +1832,8 @@ def probe(title, aliases=None, limit=6):
             if c["sid"] in seen:
                 continue
             seen.add(c["sid"])
-            terms = [title] + [a for a in (aliases or []) if a]
+            c["_query"] = term
+            terms = [title] + [a for a in (aliases or []) if a] + [term]
             c["score"] = max([_rank(c, t) for t in terms] or [0])
             c["trust"] = any(_tight(c, t) for t in terms)
             res.append(c)
