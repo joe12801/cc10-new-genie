@@ -57,6 +57,8 @@ App 内 `startMuteLoop()` 每 **120ms** 重置 genie 组为 0（genie 每次播�
 
 调完播报「音量 N」，并写回 `config.json` 的 `alarm_volume`（同时写一份 `files/alarm_vol.txt`，
 防止 config.json 被 root 改属主后应用写不进去）。配置里的 `alarm_volume` 也当作开机默认值。
+如果用 root 重建过 files 里的配置，除了 `chown -R u0_a19:u0_a19 .../files`，还必须
+`restorecon -R .../files`；否则文件会留在 `system_data_file`，属主正确也仍被 SELinux 拒绝写入。
 
 **唯一例外：看视频期间**。nPlayer 这类第三方播放器只认 `STREAM_MUSIC`，而这条流平时是 0，
 所以 `handleMovie()` 会设 `musicUnlockUntil`（4 小时），静音循环在这段时间内把整组流恢复到
@@ -131,7 +133,7 @@ cp config.example.json config.json   # 填入 llm_url / llm_key / tts_url
 adb push config.json /data/data/com.cc10.assistant/files/config.json
 ```
 
-App 用 root 读 logcat，需在 Magisk 中为该应用 uid 授权 root（或 `magisk --sqlite "INSERT OR REPLACE INTO policies (uid,policy,until,logging,notification) VALUES (<uid>,2,0,1,0)"`）。
+App 用 root 读 logcat，需在 Magisk 中为该应用 uid 授权 root（或 `magisk --sqlite "INSERT OR REPLACE INTO policies (uid,policy,until,logging,notification) VALUES (<uid>,2,0,0,0)"`）。`policy=2` 是永久允许，`logging=0、notification=0` 才能避免每次 su 都弹提示并拉起 Magisk 管理器。助手启动时会重新校正这三个值，但不能绕过 Magisk 对未授权应用的询问。
 
 ### 5. 开机自启
 
@@ -632,6 +634,17 @@ val url = "http://$host/$token"
 | 「下一集」「上一集」 | `next` / `previous` |
 | 「跳到第二十集」 | `episode{value:20}`，中文数字也认 |
 | 「暂停」「继续」「快进」「快退」 | `pause` / `resume` / `forward` / `backward` |
+
+### 红果音量与单集不可播
+
+- 红果和百度网盘使用同一套视频音量：每次新剧开播把功放设到 **30%（0..7 的第 2 档）**，
+  系统视频音量沿用 `video_volume`；播放中手动调整不会被定时任务反复盖回去。
+- `com.hongguotv.nativeapp` 必须在 `VOL_WHITELIST` 里。否则开播时靠 4 分钟临时解锁还有声音，
+  窗口一过就被静音循环压掉；重启后功放归零也无法自动恢复。
+- 0.16.30 的「本集没有符合当前清晰度和解码能力的片源」错误页可以从控件树识别。此时
+  `active=true` 不代表真的在播；助手会明确提示换集或切换解码方式，不再误报点播成功。
+- 更新只从 [N3urda/hongguoTV Releases](https://github.com/N3urda/hongguoTV/releases) 获取。
+  CC10 是 Android 8.1 / ARM32，应选 `android6-arm32-v7a.apk`，同签名覆盖安装，不先卸载。
 
 ## 官方影视技能抢播（说「我要流浪地球」弹出优酷）
 

@@ -83,6 +83,7 @@ public class AssistantService extends Service {
             public void onLoadComplete(android.media.SoundPool sp, int sampleId, int status) { wakeReady = (status == 0); }
         });
         wakeSoundId = wakePool.load(getFilesDir() + "/wake.wav", 1);
+        ensureRootQuiet();
         startLogcatReader();
         startMuteLoop();
         startHomeGuard();
@@ -258,6 +259,7 @@ public class AssistantService extends Service {
     static final String[] VOL_WHITELIST = {
             "com.baidu.netdisk.tv",                  // 百度网盘 TV
             "com.baidu.netdisk",
+            "com.hongguotv.nativeapp",               // 红果短剧 TV（以前漏了，4 分钟后会误静音）
             "com.qiyi.video.tv", "com.qiyi.video",   // 爱奇艺
             "com.tcent.tmsvideo", "com.ktcp.video",  // 腾讯视频
             "com.youku.tv", "com.tudou.tv",          // 优酷
@@ -457,7 +459,10 @@ public class AssistantService extends Service {
              * 表现是「昨天有声音，今天又没了」）。这里兜底拉回一档，
              * 但只在确实是 0 的时候动，不覆盖用户自己调好的音量。
              */
-            if (inVideoApp && ampGet() == 0) ampSet(5);
+            if (inVideoApp && ampGet() == 0) {
+                // 红果和百度网盘统一从 30%（8 档里的第 2 档）恢复；其它 App 保留旧行为。
+                ampSet(HG_PKG.equals(fgPkg) ? 2 : 5);
+            }
             /*
              * 视频播放期间整组恢复音量。
              *
@@ -585,7 +590,8 @@ public class AssistantService extends Service {
     /** 媒体流是解锁状态：电影、nPlayer、夸克 App 自己出声 */
     boolean movieAudioActive() {
         long now = System.currentTimeMillis();
-        return now < musicUnlockUntil || TvActivity.isMoviePlaying() || now < quarkAppUntil;
+        return now < musicUnlockUntil || TvActivity.isMoviePlaying() || now < quarkAppUntil
+                || inVolumeWhitelist();   // 红果/网盘超过临时窗口后，语音调音量仍要落到视频流
     }
 
     void onVolumeKey(int delta) {
@@ -2420,7 +2426,8 @@ public class AssistantService extends Service {
         // 现在红果打不开就明确告诉用户并收掉等待画面，不再有任何 m3u8 退路。
         Log.w(TAG, "hongguo app miss, no fallback: " + kw);
         musicUnlockUntil = 0;
-        say("红果短剧暂时打不开，" + kw + "先看不了。");
+        if (hgLastError.length() > 0) say(hgLastError);
+        else say("红果短剧暂时打不开，" + kw + "先看不了。");
         TvActivity.closeUi();
         if (TvActivity.instance == null) silenceStreams();
     }
@@ -2437,6 +2444,52 @@ public class AssistantService extends Service {
     // 会报出「剧名第几季, 第几集」，正好可以用来验收有没有点错。
 
     static final String HG_PKG = "com.hongguotv.nativeapp";
+    /** 与百度网盘 PLAY_VOL=30 一致：0..7 共 8 档，第 2 档约 30%。 */
+    static final int HG_AMP_VOL = 2;
+    /** 开播验收发现的具体错误；空串表示走原来的通用失败提示。 */
+    static String hgLastError = "";
+
+    /**
+     * 红果每次新开一部剧时，音量与百度网盘对齐。
+     *
+     * 功放是混音器状态，重启会归零；只在 isMusicActive() 的白名单分支里等它恢复，
+     * 重启后的第一次开播就会出现「有画面、功放仍是 0」。这里在 play 接口受理后
+     * 主动设一次 30%，然后让静音循环按 video_volume 写一次系统音量。进入持续播放后
+     * 由 VOL_WHITELIST 接管，不再依赖那 4 分钟的临时解锁窗口。
+     * 播放中用户按音量键调功放不会被覆盖；下次重新点播才回到默认档。
+     */
+    void hgPrepareAudio() {
+        // 和百度网盘走同一个服务端 ADB 通道。App 里的 su 在 MT8167 上偶发 EOF，
+        // ampSet 又会先写缓存，曾出现「缓存是 2，真实混音器还是 0」的假成功。
+        boolean serverOk = false;
+        for (int attempt = 0; attempt < 2 && !serverOk; attempt++) {
+            try {
+                String r = httpText(movieService() + "/bdapp/vol?set=30", 1024, 10000);
+                int real = new org.json.JSONObject(r).optInt("amp", -1);
+                if (real >= 0) ampVol = real;
+                serverOk = real == HG_AMP_VOL;
+                Log.i(TAG, "hg audio server[" + attempt + "]: " + r);
+            } catch (Exception e) {
+                Log.w(TAG, "hg audio server failed[" + attempt + "]: " + e.getMessage());
+            }
+            if (!serverOk) nap(400);   // ADB 偶尔第一次读不到混音器，立即复核一次
+        }
+        if (!serverOk) {
+            ampVol = -1;                  // 不拿旧缓存判断，强制尝试本地兜底
+            if (ampGet() != HG_AMP_VOL) ampSet(HG_AMP_VOL);
+        }
+        soundUnlocked = false;             // 新片开始时应用一次已记住的视频音量
+        silenceStreams();
+        Log.i(TAG, "hg audio: amp=" + ampGet() + "/" + AMP_MAX + " video=" + videoVol());
+    }
+
+    /** 红果 0.16.30 的片源/解码错误页有原生控件，可直接读出来，不靠截图猜。 */
+    boolean hgPlaybackError() {
+        String xml = sh("rm -f /sdcard/hg.xml; uiautomator dump /sdcard/hg.xml >/dev/null 2>&1; "
+                + "cat /sdcard/hg.xml");
+        return xml.contains("没有符合当前清晰度") || xml.contains("没有符合当前清晰度和解码能力")
+                || (xml.contains("立即重试") && xml.contains("切换解码方式") && xml.contains("返回选集"));
+    }
 
     /** 剧名转拼音：红果的搜索框吃拼音，中文送不进去 */
     String llmPinyin(String name) {
@@ -2471,6 +2524,24 @@ public class AssistantService extends Service {
             Log.w(TAG, "pinyin failed: " + name);
             return "";
         }
+    }
+
+    /**
+     * 每次服务启动校正自己的 Magisk 策略：永久允许、不记录、不弹通知。
+     *
+     * ROOT 授权仍由 Magisk 强制执行；没有 policy=2 时这里并不能绕过系统授权。
+     * 已授权后，主动把 logging/notification 归 0，避免重启后一次 su 又拉起授权界面和
+     * 50MB+ 的 Magisk 管理器（这台 1GB 盒子很容易因此卡死）。
+     */
+    void ensureRootQuiet() {
+        int uid = android.os.Process.myUid();
+        String sql = "update policies set policy=2,logging=0,notification=0,until=0 where uid="
+                + uid + "; select uid,policy,logging,notification,until from policies where uid="
+                + uid + ";";
+        String out = sh("magisk --sqlite \"" + sql + "\"");
+        if (out.contains("policy=2") && out.contains("logging=0") && out.contains("notification=0"))
+            Log.i(TAG, "root quiet: uid=" + uid + " policy=2 logging=0 notification=0");
+        else Log.w(TAG, "root quiet check unavailable: " + out.trim());
     }
 
     /** 跑一条 root shell 并取标准输出（stderr 也并进来，命令失败时能看见原因） */
@@ -2932,6 +3003,9 @@ public class AssistantService extends Service {
         String pr = hgApi(base, "{\"action\":\"play\",\"id\":\"" + id
                 + "\",\"source\":\"search\",\"scope\":" + scope + "}");
         Log.i(TAG, "hg play: " + pr);
+        if (pr.length() == 0) { hgLastError = ""; return false; }
+        hgLastError = "";
+        hgPrepareAudio();
         // 这里千万别按 BACK 去关弹窗：播放页刚起来，一按就退回详情页，等于没播。
         // 弹窗在开播后会自己收起来。
         // 但要把我们那张「正在找短剧」的等待画面收掉，否则它被红果盖在后台，
@@ -2961,6 +3035,17 @@ public class AssistantService extends Service {
                     Log.i(TAG, "hg paused after play, resume: "
                             + hgApi(base, "{\"action\":\"resume\"}"));
                     continue;      // 让它再跑一轮，确认真的动起来了
+                }
+                if (!j.optBoolean("playing", false)) {
+                    // 0.16.30 遇到单集无兼容片源时，status 仍是 active=true、playing=false。
+                    // 以前补一次 resume 后直接 return true，嘴上成功、屏幕却是错误页。
+                    if (hgPlaybackError()) {
+                        hgLastError = "这一集没有符合解码能力的片源，可以换一集，或在红果里切换解码方式。";
+                        Log.w(TAG, "hg episode source/decoder unavailable: " + t
+                                + " ep" + j.optInt("episode", 0));
+                        return false;
+                    }
+                    continue;      // 普通起播缓冲多等一轮，不急着报错
                 }
                 // 实际标题常常比嘴上说的更完整（说「聚宝仙盆砸灵根」，真名是
                 // 《聚宝仙盆之杂灵根才是真BOSS》），而且带同音错字，纯比子串会
