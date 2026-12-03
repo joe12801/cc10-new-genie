@@ -299,6 +299,10 @@ public class AssistantService extends Service {
     static volatile int ampVol = -1;
     static volatile long fgAt = 0;
     static volatile String fgPkg = "";
+    /** 听书类 App 最近在前台/在播的时间窗（10 分钟），窗内才去查后台会话 */
+    static volatile long audioAppHotUntil = 0;
+    /** 热点之外的兜底探测时刻（60 秒一次） */
+    static volatile long audioProbeAt = 0;
 
     /*
      * 「白名单 App 正在播放」的判定与缓存。
@@ -310,11 +314,14 @@ public class AssistantService extends Service {
      */
     static volatile long mediaAt = 0;
     static volatile boolean mediaPlaying = false;
+    /** 缓存是给哪个包算的：换包必须重算，否则会拿红果的结果去判听书 */
+    static volatile String mediaPkg = "";
 
     boolean mediaPlaying(String pkg) {
         long now = System.currentTimeMillis();
-        if (now - mediaAt < 2000) return mediaPlaying;
+        if (now - mediaAt < 2000 && pkg != null && pkg.equals(mediaPkg)) return mediaPlaying;
         mediaAt = now;
+        mediaPkg = pkg == null ? "" : pkg;
         mediaPlaying = false;
         try {
             String out = sh("dumpsys media_session");
@@ -414,14 +421,41 @@ public class AssistantService extends Service {
     /** 当前是不是在白名单 App 里看片 */
     boolean inVolumeWhitelist() {
         String p = foregroundPkg();
-        if (p == null || p.length() == 0) return false;
+        if (p == null) p = "";
         boolean white = false;
         for (String w : VOL_WHITELIST) {
             if (p.equals(w) || p.startsWith(w)) { white = true; break; }
         }
-        if (!white) return false;
+        if (!white) {
+            /*
+             * 按 HOME 退到桌面还在听（2026-12-04 实测：听书时按 HOME 逛桌面，
+             * STREAM_MUSIC 被静音循环压成 0，书就听不见了）。听书这类 App 只要
+             * 会话还是 state=3 就放开，不看前台。视频类仍要求在前台 —— 它们
+             * 退到后台本来就会自己暂停，放开只会漏精灵的声音。
+             *
+             * 只在「刚听过的 10 分钟」里查：正常待机（桌面 / 精灵首页）一次 su 都不 fork，
+             * 这颗 MT8167 经不起每 2 秒起一个 root shell。
+             */
+            if (System.currentTimeMillis() >= audioAppHotUntil) {
+                // 热点过期（听了超过 10 分钟 / 服务刚重启）：每 60 秒探一次，
+                // 探到在播就续 10 分钟，别让「重启后已经播很久」一直静音
+                long now2 = System.currentTimeMillis();
+                if (now2 - audioProbeAt < 60000) return false;
+                audioProbeAt = now2;
+            }
+            for (String w : AUDIO_FG_UNLOCK) {
+                if (mediaPlaying(w)) {
+                    audioAppHotUntil = System.currentTimeMillis() + 600000;
+                    return true;
+                }
+            }
+            return false;
+        }
         for (String w : AUDIO_FG_UNLOCK) {
-            if (p.equals(w) || p.startsWith(w)) return true;
+            if (p.equals(w) || p.startsWith(w)) {
+                audioAppHotUntil = System.currentTimeMillis() + 600000;   // 10 分钟热点
+                return true;
+            }
         }
         /*
          * 2026-12-03 用户：「红果的声音还是不行，手动加音量就马上静音」。
@@ -1475,6 +1509,9 @@ public class AssistantService extends Service {
                 if (isVolumeControl(text)) { awaitingOfficial = false; doVolumeControl(text); return; }
                 // 「打开XX」：只有后面跟着认识的应用名才接，不会抢点播 / 闲聊
                 if (handleAppOpen(text)) { awaitingOfficial = false; return; }
+                // 「听到哪了 / 第几集了」：查询类，必须排在控制类前面 ——
+                // 「播到第几集」里带「第几集」，别被后面的换集逻辑当成换集
+                if (nowPlayingQuery(text)) { awaitingOfficial = false; return; }
                 if (quarkAppControl(text)) { awaitingOfficial = false; return; }
                 if (genericAppControl(text)) { awaitingOfficial = false; return; }
                 // 有声书在放时，「快进 15 秒 / 下一集 / 继续」归它，
@@ -2203,6 +2240,121 @@ public class AssistantService extends Service {
      * 「最近 5 分钟内确实有声音」才认，避免把「播放周杰伦」这种点播吞掉。
      */
     /**
+     * 「听到哪了 / 第几集了 / 播到哪儿了 / 什么进度」——查询类语音。
+     *
+     * 数据源是前台 App 的 MediaSession：随身听书的 session 里
+     * `metadata:size=10, description=第5集, 完美世界:多人剧版, 完美世界:多人剧版`
+     * 第一段是集号、第二段是书名，state=3 表示在播、2 表示暂停（实测 2026-12-04）。
+     * 精灵自己的音乐会话也长这样（description=光辉岁月, BEYOND），
+     * 所以这个函数对任何有 MediaSession 的 App 都成立，不只是听书。
+     *
+     * 优先级说明：必须排在控制类前面。以前「播到第几集了」会被 genericAppControl
+     * 的 epNext 分支当成「换集」直接切下一集，问一句反而跳集了。
+     */
+    boolean nowPlayingQuery(String t) {
+        if (t == null || t.length() > 16) return false;
+        boolean ask = t.contains("听到哪") || t.contains("听到那") || t.contains("听哪了")
+                || t.contains("播到哪") || t.contains("播到那") || t.contains("放到哪")
+                || t.contains("第几集") || t.contains("几集了") || t.contains("什么进度")
+                || t.contains("在听什么") || t.contains("听的是什么") || t.contains("放的是什么")
+                || t.contains("听的啥") || t.contains("放的啥");
+        if (!ask) return false;
+        // 「下一集 / 上一集 / 换一集」是控制，不是查询
+        if (t.contains("下一集") || t.contains("上一集") || t.contains("换一集")
+                || t.contains("换个") || t.contains("跳到")) return false;
+
+        String pkg = foregroundPkg();
+        if (pkg == null) pkg = "";
+        // 桌面 / 自家界面 / 系统界面：用户可能按 HOME 退出来了还在听，照样回答
+        boolean desk = pkg.length() == 0 || pkg.equals(getPackageName())
+                || pkg.startsWith("com.dangbei1.tvlauncher") || pkg.startsWith("com.android.launcher")
+                || pkg.startsWith("com.tvmedia.launcher") || pkg.startsWith("com.android.systemui");
+        // 前台不是 App 时就按「谁在播」找（实测：按 HOME 后说「听到哪了」也该答得出来）
+        String[] info = nowPlayingInfo(desk ? "" : pkg);
+        if (info == null && !desk) info = nowPlayingInfo("");
+        if (info == null) {
+            Log.i(TAG, "now playing: no session (fg=" + pkg + ")");
+            // 红果没暴露 MediaSession，它自己的播放/剧集控制还归它，别在这里截胡
+            if (pkg.equals(HG_PKG)) return false;
+            say("现在没在放东西。");
+            return true;
+        }
+        String what = info[0];                 // 第5集 / 光辉岁月
+        String name = info[1];                 // 完美世界:多人剧版 / BEYOND
+        // 「完美世界:多人剧版」这种副标题念出来是「冒号多人剧版」，没意义，去掉
+        name = name.replaceAll("[:：][^:：]{1,10}版$", "").trim();
+        int st = 0;
+        try { st = Integer.parseInt(info[2]); } catch (Exception ignored) {}
+        String act = "com.wang.ssts".equals(info[4]) ? "正在听" : "正在播放";
+        StringBuilder sb = new StringBuilder(act);
+        if (name.length() > 0 && !name.equals(what)) sb.append(name).append("，");
+        sb.append(what);
+        if (st == 2) sb.append("，已暂停");
+        else if (st != 3 && st != 6 && st != 7 && st != 8) sb.append("，停着");
+        sb.append("。");
+        Log.i(TAG, "now playing: " + info[4] + " -> " + what + " / " + name + " st=" + st);
+        say(sb.toString());
+        return true;
+    }
+
+    /**
+     * 读 MediaSession：返回 { 描述, 名字, state, 秒, 包名 }；没有可用会话返回 null。
+     *
+     * pkg 有值时只认这个包；pkg 为空时挑「真正在播的那个」（state=3/6/7/8），
+     * 并且跳过精灵自己的音乐会话、蓝牙和本 App —— 它们永远挂在会话栈里，
+     * 混着看会把「正在听第5集」答成「正在播放光辉岁月」。
+     */
+    String[] nowPlayingInfo(String pkg) {
+        String out;
+        try { out = sh("dumpsys media_session"); } catch (Throwable t) { return null; }
+        if (out == null || out.length() == 0) return null;
+        java.util.ArrayList<String[]> all = new java.util.ArrayList<String[]>();
+        String cur = null, desc = "", name = "";
+        int st = -1, sec = 0;
+        String[] lines = out.split("\n");
+        for (int i = 0; i <= lines.length; i++) {
+            String l = i < lines.length ? lines[i] : "package=__end__";
+            String tl = l.trim();
+            if (tl.startsWith("package=")) {
+                if (cur != null && desc.length() > 0 && !"null".equals(desc)) {
+                    all.add(new String[]{desc, name, String.valueOf(st), String.valueOf(sec), cur});
+                }
+                cur = tl.substring("package=".length()).trim();
+                desc = ""; name = ""; st = -1; sec = 0;
+                continue;
+            }
+            if (cur == null) continue;
+            if (l.contains("state=PlaybackState")) {
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("state=(-?\\d+)").matcher(l);
+                if (m.find()) { try { st = Integer.parseInt(m.group(1)); } catch (Exception ignored) {} }
+                m = java.util.regex.Pattern.compile("position=(\\d+)").matcher(l);
+                if (m.find()) { try { sec = Integer.parseInt(m.group(1)) / 1000; } catch (Exception ignored) {} }
+            }
+            if (l.contains("metadata:")) {
+                int i2 = l.indexOf("description=");
+                String rest = i2 >= 0 ? l.substring(i2 + "description=".length()).trim() : "";
+                String[] parts = rest.split(", ");
+                if (parts.length > 0) desc = parts[0].trim();
+                if (parts.length > 1 && !"null".equals(parts[1].trim())) name = parts[1].trim();
+            }
+        }
+        if (pkg != null && pkg.length() > 0) {
+            for (String[] s : all) if (pkg.equals(s[4])) return s;
+            return null;
+        }
+        for (String[] s : all) {
+            int v = -1;
+            try { v = Integer.parseInt(s[2]); } catch (Exception ignored) {}
+            if (v != 3 && v != 6 && v != 7 && v != 8) continue;
+            if (s[4].equals(getPackageName()) || s[4].startsWith("com.alibaba.")
+                    || s[4].startsWith("com.android.bluetooth")) continue;
+            return s;
+        }
+        return null;
+    }
+
+    /**
      * 通用 App 控制（用户 2026-12-03：「退出、关闭、暂停这些指令最好通用大部分 App」）。
      *
      * 只要前台是个 App，退出类的话就把它整个关掉（第三方 App force-stop；设置这类
@@ -2700,6 +2852,9 @@ public class AssistantService extends Service {
         // 云端常把「打开红果短剧」同时当成点歌派给精灵自己的音乐技能：
         // 我们开了 App，它却在后台放酷狗的歌，还把音乐页顶到前台。开完 App 盯一会儿，
         // 一响就掐、被抢了前台就把 App 拉回来。
+        for (String w : AUDIO_FG_UNLOCK) {
+            if (pkg.equals(w)) audioAppHotUntil = System.currentTimeMillis() + 600000;
+        }
         watchGenieMusic(fl, pkg);
         verifyAppOpen(pkg, fl);
     }
