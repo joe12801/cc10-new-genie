@@ -244,6 +244,12 @@ public class AssistantService extends Service {
     static     volatile int    bdAppNo = 0;
     static     volatile long   bdAppUntil = 0;
 
+    /** 正在听的有声书：书名 + 这段时间内「下一集/快进」都算它的控制词 */
+    static     volatile String audioBook = "";
+    static     volatile long   audioBookUntil = 0;
+    /** 进度上报线程的序号，换书就作废上一条 */
+    volatile int audioSeq = 0;
+
     /**
      * 视频类 App 白名单：在这些 App 里看片，声音必须放开。
      *
@@ -260,6 +266,7 @@ public class AssistantService extends Service {
             "com.baidu.netdisk.tv",                  // 百度网盘 TV
             "com.baidu.netdisk",
             "com.hongguotv.nativeapp",               // 红果短剧 TV（以前漏了，4 分钟后会误静音）
+            "com.wang.ssts",                         // 随身听书（听书时静音循环不能压它的音量）
             "com.qiyi.video.tv", "com.qiyi.video",   // 爱奇艺
             "com.tcent.tmsvideo", "com.ktcp.video",  // 腾讯视频
             "com.youku.tv", "com.tudou.tv",          // 优酷
@@ -268,6 +275,24 @@ public class AssistantService extends Service {
             "com.mxtech.videoplayer.ad",             // MX Player
             "org.xbmc.kodi",
             "com.cc10.assistant",                    // 我们自己的播放器
+    };
+
+    /*
+     * 只要在前台就放开音量的 App（不再要求「证明它确实在播」）。
+     *
+     * 门槛在于这台机器根本没法便宜地证明：随身听书（ssts）用 media3 ExoPlayer 播放，
+     * 实测 `dumpsys audio` 的 players 列表是空的（AudioService 不认这个 player），
+     * 所以 isMusicActive() 恒 false；退到 dumpsys media_session 那条路又要 fork su，
+     * 而 Magisk 的 su 从 App 进程调用时灵时不灵（见 foregroundPkg 的注释）。
+     * 两条路都断，白名单永远 false → 静音循环每 120ms 把 MUSIC/TTS 压回 0 →
+     * 用户看到的就是「听书没声音，按音量键还自己跳回去」。
+     *
+     * 所以这类「用户点开就是为了听」的 App，判定只认前台。代价是如果精灵在这期间
+     * 自己播报，声音会漏出来；比起听不了书，这个代价可以接受，而且开 App 那条链
+     * 上 watchGenieMusic 本来就会掐精灵的音乐。
+     */
+    static final String[] AUDIO_FG_UNLOCK = {
+            "com.wang.ssts",                         // 随身听书
     };
     static final String AMP_CTL = "Audio Amp Playback Volume";    static final int AMP_MAX = 7;
     /** 功放当前档位；-1 = 还没从混音器读过 */
@@ -395,6 +420,9 @@ public class AssistantService extends Service {
             if (p.equals(w) || p.startsWith(w)) { white = true; break; }
         }
         if (!white) return false;
+        for (String w : AUDIO_FG_UNLOCK) {
+            if (p.equals(w) || p.startsWith(w)) return true;
+        }
         /*
          * 2026-12-03 用户：「红果的声音还是不行，手动加音量就马上静音」。
          *
@@ -1449,10 +1477,15 @@ public class AssistantService extends Service {
                 if (handleAppOpen(text)) { awaitingOfficial = false; return; }
                 if (quarkAppControl(text)) { awaitingOfficial = false; return; }
                 if (genericAppControl(text)) { awaitingOfficial = false; return; }
+                // 有声书在放时，「快进 15 秒 / 下一集 / 继续」归它，
+                // 不能落到 isControl（那里只有歌的上一首下一首）
+                if (audioControl(text)) { awaitingOfficial = false; return; }
                 if (isMovieControl(text)) { awaitingOfficial = false; doMovieControl(text); return; }
                 if (isControl(text)) { awaitingOfficial = false; doControl(text); return; }
                 if (isTvControl(text)) { awaitingOfficial = false; doTvControl(text); return; }
                 if (isTv(text)) { awaitingOfficial = false; handleTv(text); return; }
+                // 听书：必须在 isMusic 之前 —— 「播放评书」含「播放」，会被 isMusic 捞走
+                if (isAudioBook(text)) { awaitingOfficial = false; handleAudioBook(text); return; }
                 // 关键词漏掉的交给模型判一次：「放个万妖图录传」里没有「短剧」二字，
                 // isDrama 会放过它，接着被 isMovie 的宽口径捞走，拿去苹果 CMS 搜
                 // 短剧当然搜不到；生僻剧名还会被 ASR 写成谐音（图录 → 屠龙）。
@@ -1996,6 +2029,8 @@ public class AssistantService extends Service {
             }
             musicUnlockUntil = System.currentTimeMillis() + 2 * 60 * 1000L;
             silenceStreams();
+            // 从听书切到看片：先落盘进度
+            if (audioBook.length() > 0) { saveAudioProgress(); audioBook = ""; audioSeq++; }
             if (music.isActive()) music.stop();
             if (live != null) { try { live.stop(); } catch (Exception ignored) {} }
 
@@ -2136,6 +2171,8 @@ public class AssistantService extends Service {
             try { TvActivity.openLoading(this, "正在夸克网盘找：" + kw); } catch (Exception ignored) {}
             musicUnlockUntil = System.currentTimeMillis() + 2 * 60 * 1000L;
             silenceStreams();
+            // 从听书切到看片：先落盘进度
+            if (audioBook.length() > 0) { saveAudioProgress(); audioBook = ""; audioSeq++; }
             if (music.isActive()) music.stop();
             if (live != null) { try { live.stop(); } catch (Exception ignored) {} }
 
@@ -2499,6 +2536,9 @@ public class AssistantService extends Service {
         "夸克=com.quark.yun.tv", "夸克网盘=com.quark.yun.tv",
         "openlist=com.tvmedia.openlist", "alist=com.tvmedia.openlist",
         "优酷=com.youku.iot", "优酷视频=com.youku.iot",
+        // 随身听书（ssts）：聚合听书，插件源在 files/plugins/ShunSources
+        "听书=com.wang.ssts", "随身听书=com.wang.ssts", "ssts=com.wang.ssts",
+        "有声书=com.wang.ssts", "听书软件=com.wang.ssts",
         "浏览器=com.mmbox.xbrowser", "xbrowser=com.mmbox.xbrowser",
         "设置=com.android.settings", "系统设置=com.android.settings",
         "桌面=com.dangbei1.tvlauncher/com.dangbei.launcher.ui.main.MainActivity",
@@ -4278,7 +4318,162 @@ public class AssistantService extends Service {
         return t.contains("听") && t.contains("歌");
     }
 
+    // ---------------------------------------------------------------- 有声书 / 播客
+    //
+    // 音源只在用户自己的网盘里：聚合站搜不到有声书（「单田芳」「有声小说」都是 0
+    // 候选，那几个站只收影视），YouTube 那条路缺 key。所以这里只做三件事：
+    // 按书名找到书 → 按文件名顺序播 → 每 15 秒记一次「听到第几集第几秒」。
+    // 书放在网盘任意文件夹下都行（/有声书/三体/001.mp3），说「听书 三体」。
+
+    boolean isAudioBook(String t) {
+        if (t == null) return false;
+        if (t.contains("听说") || t.contains("听不懂") || t.contains("听写")) return false;
+        if (t.contains("听书") || t.contains("有声书") || t.contains("有声小说")
+                || t.contains("有声读物") || t.contains("评书") || t.contains("相声")
+                || t.contains("播客") || t.contains("讲书")) return true;
+        // 没点名书目：接着上次那本
+        return (t.contains("继续听") || t.contains("接着听")) && !t.contains("歌");
+    }
+
+    /** 有声书在放时的控制词。语义和音乐不同（「下一集」不是「下一首」） */
+    boolean audioControl(String t) {
+        if (audioBook.length() == 0) return false;
+        if (System.currentTimeMillis() > audioBookUntil) return false;
+        if (!music.isActive()) return false;
+        if (t.contains("吗") || t.contains("为什么") || t.contains("怎么") || t.contains("什么")) return false;
+        if (t.length() > 14) return false;
+        boolean hit = t.contains("快进") || t.contains("快退") || t.contains("前进") || t.contains("倒退")
+                || t.contains("下一集") || t.contains("上一集") || t.contains("下一章")
+                || t.contains("上一章") || t.contains("暂停") || t.contains("继续")
+                || t.contains("停止") || t.contains("不听了") || t.contains("关掉")
+                || t.contains("退出");
+        if (hit) doAudioControl(t);
+        return hit;
+    }
+
+    void doAudioControl(String t) {
+        if (t.contains("快进") || t.contains("前进")) { music.seekBy(15000); say("快进十五秒。"); }
+        else if (t.contains("快退") || t.contains("倒退")) { music.seekBy(-15000); say("倒退十五秒。"); }
+        else if (t.contains("下一集") || t.contains("下一章")) { music.next(); say("下一集。"); }
+        else if (t.contains("上一集") || t.contains("上一章")) { music.prev(); say("上一集。"); }
+        else if (t.contains("暂停")) { music.pause(); say("暂停。"); }
+        else if (t.contains("继续")) { music.resume(); say("继续。"); }
+        else {
+            saveAudioProgress();
+            music.stop();
+            audioBook = "";
+            audioSeq++;
+            say("不听了。");
+        }
+    }
+
+    /**
+     * 从话里取书名。只剥固定词，不逐字删 ——「平凡的世界」里的「的」是书名的一部分。
+     */
+    String extractAudioTitle(String t) {
+        String s = t == null ? "" : t;
+        String[] junk = {"帮我", "麻烦你", "麻烦", "我想", "我要", "给我", "继续听", "接着听",
+                "继续", "接着", "播放一下", "播放", "放一下", "放一首", "听一下", "听听",
+                "听书", "有声书", "有声小说", "有声读物", "评书", "相声", "播客", "讲书",
+                "全集", "一下", "一首", "吧", "。", "，", ",", "？", "?"};
+        for (String w : junk) s = s.replace(w, "");
+        s = s.replace("听", "").replace("书", "").trim();
+        s = s.replaceAll("^的+|的+$", "").trim();
+        if (s.length() < 1 || s.length() > 20) return "";
+        return s;
+    }
+
+    void handleAudioBook(String text) throws Exception {
+        // 换书之前先把上一本的进度落盘
+        if (audioBook.length() > 0) { saveAudioProgress(); audioSeq++; }
+
+        String book = extractAudioTitle(text);
+        if (book.length() == 0) {
+            try {
+                JSONObject p = new JSONObject(httpBody(movieService() + "/audio/progress", 4096, 8000));
+                book = p.optString("book");
+            } catch (Exception ignored) {}
+            if (book.length() == 0) {
+                speak("你想听哪本书？把音频放网盘里，说书名就行。");
+                return;
+            }
+            say("继续听" + book + "。");
+        } else {
+            say("好，正在找" + book + "。");
+        }
+
+        String body;
+        try {
+            body = httpBody(movieService() + "/audio/find?wd="
+                    + URLEncoder.encode(book, "UTF-8"), 512 * 1024, 90000);
+        } catch (Exception e) {
+            Log.w(TAG, "audio find failed: " + e.getMessage());
+            speak("电影服务连不上，稍后再试。");
+            return;
+        }
+        JSONObject j = new JSONObject(body);
+        if (!j.optBoolean("ok")) {
+            Log.i(TAG, "audio miss: " + j.optString("msg"));
+            speak(book + "在网盘里没找到音频。");
+            return;
+        }
+        String realBook = j.optString("book", book);
+        JSONArray items = j.optJSONArray("items");
+        if (items == null || items.length() == 0) { speak("这本书里没有音频。"); return; }
+
+        java.util.List<String[]> q = new java.util.ArrayList<String[]>();
+        String base = movieService();
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject it = items.getJSONObject(i);
+            q.add(new String[]{it.optString("name"), base + it.optString("url")});
+        }
+        int idx = Math.max(0, Math.min(j.optInt("index", 0), q.size() - 1));
+        int pos = Math.max(0, j.optInt("pos", 0));
+
+        if (music.isActive()) music.stop();
+        music.playUrls(q, idx, pos * 1000);
+        audioBook = realBook;
+        audioBookUntil = System.currentTimeMillis() + 6 * 60 * 60 * 1000L;
+        startAudioReport(realBook);
+        String ep = q.get(idx)[0];
+        if (pos > 0) {
+            say("接着听" + realBook + "，" + (pos / 60) + "分" + (pos % 60) + "秒。");
+        } else {
+            say("开始听" + realBook + "，共" + q.size() + "集。");
+        }
+        Log.i(TAG, "audio play: " + realBook + " idx=" + idx + " pos=" + pos + " n=" + q.size());
+    }
+
+    /** 每 15 秒把「听到第几集第几秒」报给服务端；换书/停止时线程自己退出 */
+    void startAudioReport(final String book) {
+        final int seq = ++audioSeq;
+        new Thread(new Runnable() { public void run() {
+            while (seq == audioSeq && music.isActive()) {
+                try { Thread.sleep(15000); } catch (InterruptedException e) { return; }
+                if (seq != audioSeq) return;
+                int pos = music.position() / 1000;
+                String name = music.currentName();
+                if (pos > 0 && name.length() > 0) saveAudioProgress(book, pos, name);
+            }
+        }}, "audio-progress").start();
+    }
+
+    void saveAudioProgress() {
+        saveAudioProgress(audioBook, music.position() / 1000, music.currentName());
+    }
+
+    void saveAudioProgress(String book, int pos, String name) {
+        if (book == null || book.length() == 0 || pos <= 0) return;
+        try {
+            httpBody(movieService() + "/audio/progress?book=" + URLEncoder.encode(book, "UTF-8")
+                    + "&pos=" + pos
+                    + "&name=" + URLEncoder.encode(name == null ? "" : name, "UTF-8"), 2048, 6000);
+        } catch (Exception ignored) {}
+    }
+
     void handleMusic(String text) throws Exception {
+        // 从听书切到点歌：先把听书进度落盘，否则下次「继续听」会从很早的位置开始
+        if (audioBook.length() > 0) { saveAudioProgress(); audioBook = ""; audioSeq++; }
         JSONObject j = extractMusic(text);
         String type = j.optString("type", "song");
         String singer = j.optString("singer", "");
