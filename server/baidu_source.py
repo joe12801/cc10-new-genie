@@ -50,7 +50,7 @@ BD_RE = re.compile(r"pan\.baidu\.com/s/([0-9A-Za-z_\-]{4,})")
 PWD_RES = (re.compile(r"[?&]pwd=([0-9a-zA-Z]{4})"),
            re.compile(r"提取码\s*[:：=]?\s*([0-9a-zA-Z]{4})"),
            re.compile(r"密码\s*[:：=]?\s*([0-9a-zA-Z]{4})"))
-VIDEO_EXT = (".mp4", ".mkv", ".ts", ".avi", ".mov", ".m2ts", ".rmvb", ".wmv", ".flv")
+VIDEO_EXT = (".mp4", ".mkv", ".ts", ".avi", ".mov", ".m2ts", ".rm", ".rmvb", ".wmv", ".flv")
 # 转存落地目录：按日期分层，根目录下 /2026/12/02。
 #
 # 以前固定放在 /apps/bdpan/hgc —— 那个目录在电视端 App 的「全部文件」里
@@ -1113,10 +1113,11 @@ def _rename_many(rows):
     tok = bdstoken()
     fl = [{"id": i, "path": p, "newname": n} for i, p, n in rows]
     r = None
-    for i in range(0, len(fl), 100):          # 接口一次最多 100 条左右，分批
+    # 百度对批量改名有风控：30 个一次提交实测 errno=12；分成 10 个一批最稳
+    for i in range(0, len(fl), 10):
         r = _jpost("https://pan.baidu.com/api/filemanager?opera=rename&async=1&channel=chunlei"
                    "&web=1&app_id=250528&clienttype=0&bdstoken=" + tok,
-                   {"filelist": json.dumps(fl[i:i + 100]), "bdstoken": tok}, timeout=40)
+                   {"filelist": json.dumps(fl[i:i + 10]), "bdstoken": tok}, timeout=40)
         if r.get("errno") != 0:
             print("[baidu] 批量改名失败 errno=%s" % r.get("errno"))
             return False
