@@ -1351,19 +1351,21 @@ _SID_CACHE = {}
 _EP_FILE = re.compile(r"^\s*第\s*0*(\d{1,3})\s*[集话]")   # 「剧名 第NN集」剧名后有空格
 
 
-def _recent_dirs(days=7):
+def _recent_dirs(days=0):
     """
-    最近几天的日期目录（新 -> 旧），当天排第一。
+    当前年份下本服务创建的日期目录（新 -> 旧），当天排第一。
 
-    只查当天的话，隔天再点同一部剧会整套重转一遍（三国演义 95 集 = 156GB）。
-    只认本服务创建的 /年/月/日 目录（例如 /2026/12/03），网盘里其他目录
-    一律不进；跨月也要回看，否则 12/03 点 11/30 转存的剧会整套重转。
+    用户 2026-12-03 要求在整个 /2026 下找：只要当年转存过，不论隔了多久、
+    跨了几个月都直接播，不再受「最近 7 天」限制。days > 0 时仍可只取前 N 个。
+    只认 /年/月/日 严格形状且日期可解析的目录，网盘其他目录一律不进。
+    默认清理保留 7 天，所以正常情况下这里也只有几天，不会逐个扫几百个目录。
     """
     today = save_dir().rstrip("/")
+    year = today[1:5]
     found = []
     try:
         for y in _list("/"):
-            if not y.get("isdir") or not re.match(r"^\d{4}$", y.get("server_filename") or ""):
+            if not y.get("isdir") or (y.get("server_filename") or "") != year:
                 continue
             for m in _list(y["path"]):
                 if not m.get("isdir") or not re.match(r"^\d{2}$", m.get("server_filename") or ""):
@@ -1380,7 +1382,9 @@ def _recent_dirs(days=7):
     except Exception:
         pass
     found.sort(reverse=True)
-    return [today] + [p for p in found if p != today][:max(0, days - 1)]
+    rest = [p for p in found if p != today]
+    days = int(days or 0)
+    return [today] + (rest[:days - 1] if days > 0 else rest)
 
 
 # 日期目录保留天数：整套转存一部剧就是 100GB+，只增不减盘迟早塞满。
@@ -1471,7 +1475,7 @@ def cleanup_old(keep_days=None, dry=False):
 
 def _local_hit(title, ep, series):
     """
-    最近几天的目录里已经有这部片/这一集，就直接返回它，不再碰分享链接。
+    当前年份的目录里已经有这部片/这一集，就直接返回它，不再碰分享链接。
 
     剧集：一部剧一个文件夹 /2026/12/03/狂飙/，里面是 第NN集.ext（老版本平铺在
     日期目录里的「剧名 第NN集.ext」也认）。整套转存之后每一集都在网盘里了，
