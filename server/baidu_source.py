@@ -1356,23 +1356,31 @@ def _recent_dirs(days=7):
     最近几天的日期目录（新 -> 旧），当天排第一。
 
     只查当天的话，隔天再点同一部剧会整套重转一遍（三国演义 95 集 = 156GB）。
-    目录形状是 /2026/12/03，同一个月里的兄弟目录按日号倒序取前几个；跨月的
-    那几天查不到就当没有，退回正常流程（最多多转一部）。
+    只认本服务创建的 /年/月/日 目录（例如 /2026/12/03），网盘里其他目录
+    一律不进；跨月也要回看，否则 12/03 点 11/30 转存的剧会整套重转。
     """
-    out = [save_dir()]
+    today = save_dir().rstrip("/")
+    found = []
     try:
-        mom = _dir_of(save_dir())
-        me = save_dir().rstrip("/").rsplit("/", 1)[-1]
-        sib = sorted((f["path"].rstrip("/") for f in _list(mom) if f.get("isdir")),
-                     key=lambda p: p.rsplit("/", 1)[-1], reverse=True)
-        for p in sib:
-            if p.rsplit("/", 1)[-1] <= me and p != save_dir().rstrip("/"):
-                out.append(p)
-            if len(out) >= days:
-                break
+        for y in _list("/"):
+            if not y.get("isdir") or not re.match(r"^\d{4}$", y.get("server_filename") or ""):
+                continue
+            for m in _list(y["path"]):
+                if not m.get("isdir") or not re.match(r"^\d{2}$", m.get("server_filename") or ""):
+                    continue
+                for d in _list(m["path"]):
+                    p = (d.get("path") or "").rstrip("/")
+                    if not d.get("isdir") or p > today or not _DATE_DIR.match(p):
+                        continue
+                    try:
+                        time.strptime(p[1:], "%Y/%m/%d")
+                    except ValueError:
+                        continue
+                    found.append(p)
     except Exception:
         pass
-    return out
+    found.sort(reverse=True)
+    return [today] + [p for p in found if p != today][:max(0, days - 1)]
 
 
 # 日期目录保留天数：整套转存一部剧就是 100GB+，只增不减盘迟早塞满。
