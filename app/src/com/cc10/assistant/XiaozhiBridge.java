@@ -40,6 +40,13 @@ final class XiaozhiBridge {
     static final int S_THINKING = 5;
     static final int S_SPEAKING = 6;
 
+    /** 听音看门狗：这么久没有像人声的电平就当用户没说话，收麦回待命（避免一直占着麦克风）。 */
+    private static final int LISTEN_IDLE_MS = 10000;
+    /** 单轮听音硬上限：一直有环境噪音也不会无限听下去。 */
+    private static final int LISTEN_MAX_MS = 30000;
+    /** 本地「像人声」的电平阈值（安静房间实测底噪峰值 ~800）。 */
+    private static final int VOICE_PEAK = 1500;
+
     private final Context ctx;
     private final AssistantService svc;
     private final XzPlayer player = new XzPlayer();
@@ -62,6 +69,11 @@ final class XiaozhiBridge {
     private volatile String lastReply = "";
     private volatile int reconnectTries;
     private volatile int connSeq;
+    private volatile long listenStartAt;
+    private volatile long lastVoiceAt;
+    private volatile boolean followUpListen;
+    /** 文字注入的一问一答：答完回唤醒待命，不顺手开麦做连续对话。 */
+    private volatile boolean textTurn;
 
     XiaozhiBridge(AssistantService svc) {
         this.svc = svc;
@@ -305,6 +317,7 @@ final class XiaozhiBridge {
             return;
         }
         lastWakeAt = now;
+        textTurn = false;
         state = S_WAKING;
         Log.i(TAG, "xz wake hit: " + kw);
         ExecutorService ex = wakeExec;
@@ -318,8 +331,8 @@ final class XiaozhiBridge {
         try {
             stopKws();
             svc.playWake();
-            // 等应答音放出去再开麦，免得把它自己录进去
-            Thread.sleep(450);
+            // 等应答音放出去再开麦，免得把它自己录进去（wake.wav 提示音约 0.65s，留一点输出余响）
+            Thread.sleep(700);
             XiaozhiClient c = client;
             if (c == null || !c.isReady()) {
                 Log.w(TAG, "xz wake: ws not ready, wait reconnect");
@@ -358,14 +371,20 @@ final class XiaozhiBridge {
 
     // ------------------------------------------------------------ 听 / 说
 
-    private boolean startListening(XiaozhiClient c) {
+    private boolean startListening(XiaozhiClient c) { return startListening(c, false); }
+
+    private boolean startListening(XiaozhiClient c, boolean followUp) {
         XzRecorder r = new XzRecorder();
         if (!r.start()) return false;
         recorder = r;
         listening = true;
         state = S_LISTENING;
+        long now = SystemClock.elapsedRealtime();
+        listenStartAt = now;
+        lastVoiceAt = now;
+        followUpListen = followUp;
         c.startListening("auto");
-        Log.i(TAG, "xz listen start");
+        Log.i(TAG, "xz listen start" + (followUp ? " follow-up" : ""));
         final XzRecorder rr = r;
         final XiaozhiClient cc = c;
         Thread t = new Thread(new Runnable() {
@@ -377,12 +396,23 @@ final class XiaozhiBridge {
                     while (listening && !stopped) {
                         int n = rr.readFrame(frame);
                         if (n <= 0) continue;
+                        int peak = 0;
+                        for (int i = 0; i < n; i++) {
+                            int v = Math.abs(frame[i]);
+                            if (v > peak) peak = v;
+                        }
+                        long tnow = SystemClock.elapsedRealtime();
+                        if (peak >= VOICE_PEAK) lastVoiceAt = tnow;
+                        if (state == S_LISTENING
+                                && (tnow - lastVoiceAt > LISTEN_IDLE_MS
+                                    || tnow - listenStartAt > LISTEN_MAX_MS)) {
+                            Log.i(TAG, "xz listen timeout follow=" + followUpListen);
+                            listenTimeout();
+                            break;
+                        }
                         short[] pcm = (n == frame.length) ? frame : Arrays.copyOf(frame, n);
                         if (frames < 250) {
-                            for (int i = 0; i < n; i++) {
-                                int v = Math.abs(pcm[i]);
-                                if (v > peakAll) peakAll = v;
-                            }
+                            if (peak > peakAll) peakAll = peak;
                             if (++frames == 250) Log.i(TAG, "xz up level peak=" + peakAll);
                         }
                         byte[] packet = uploadCodec.encode(pcm);
@@ -398,6 +428,24 @@ final class XiaozhiBridge {
         upThread = t;
         t.start();
         return true;
+    }
+
+    /** 听了一会儿没人说话：收麦回待命，重新等唤醒词。 */
+    private void listenTimeout() {
+        if (state != S_LISTENING) return;
+        stopListening();
+        state = S_READY;
+        Log.i(TAG, "xz listen timeout -> standby");
+        final XiaozhiClient c = client;
+        ExecutorService ex = wakeExec;
+        if (ex != null && !ex.isShutdown() && c != null && c.isReady()) {
+            ex.submit(new Runnable() {
+                @Override public void run() {
+                    try { Thread.sleep(150); } catch (InterruptedException ignored) { return; }
+                    if (state == S_READY && !stopped && enabled) startKws();
+                }
+            });
+        }
     }
 
     private void stopListening() {
@@ -443,20 +491,36 @@ final class XiaozhiBridge {
 
     private void onTtsStop() {
         Log.i(TAG, "xz tts stop");
-        player.finish();
-        if (state == S_SPEAKING || state == S_THINKING || state == S_LISTENING) {
-            state = S_READY;
-            final XiaozhiClient c = client;
-            ExecutorService ex = wakeExec;
-            if (ex != null && !ex.isShutdown()) {
-                ex.submit(new Runnable() {
-                    @Override public void run() {
-                        try { Thread.sleep(350); } catch (InterruptedException ignored) { return; }
-                        if (state == S_READY && !stopped && enabled && c != null && c.isReady()) startKws();
-                    }
-                });
-            }
+        final XiaozhiClient c = client;
+        ExecutorService ex = wakeExec;
+        if (ex == null || ex.isShutdown()) {
+            player.finish();
+            return;
         }
+        ex.submit(new Runnable() {
+            @Override public void run() {
+                // finish() 要把 AudioTrack 缓冲的尾巴放完（最多 2.5s），别卡住 WebSocket 读线程
+                player.finish();
+                int st = state;
+                if (st != S_SPEAKING && st != S_THINKING && st != S_LISTENING) return;
+                state = S_READY;
+                boolean cont = !"0".equals(svc.cfg("xz_continue", "1")) && !textTurn;
+                textTurn = false;
+                try { Thread.sleep(cont ? 400 : 350); } catch (InterruptedException ignored) { return; }
+                if (stopped || !enabled || state != S_READY) return;
+                XiaozhiClient cc = client;
+                if (cc == null || !cc.isReady()) return;
+                if (cont) {
+                    // 连续对话（官方 auto 模式）：答完直接接着听，下一句不用再喊唤醒词
+                    if (!startListening(cc, true)) {
+                        Log.w(TAG, "xz follow-up mic failed");
+                        startKws();
+                    }
+                } else {
+                    startKws();
+                }
+            }
+        });
     }
 
     // ------------------------------------------------------------ MCP（最小应答）
@@ -526,6 +590,7 @@ final class XiaozhiBridge {
             return false;
         }
         state = S_THINKING;
+        textTurn = true;
         stopKws();
         c.sendText(text);
         Log.i(TAG, "xz sendText: " + text);
@@ -537,6 +602,7 @@ final class XiaozhiBridge {
         int st = state;
         if (st != S_WAKING && st != S_LISTENING && st != S_THINKING && st != S_SPEAKING) return;
         Log.i(TAG, "xz interrupt: " + why + " state=" + st);
+        textTurn = false;
         stopListening();
         player.stop();
         XiaozhiClient c = client;
