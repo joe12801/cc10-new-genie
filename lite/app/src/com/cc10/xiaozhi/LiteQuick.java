@@ -134,6 +134,12 @@ final class LiteQuick {
     private static final String[] MUSIC_STOP = {
             "停止播放", "停止音乐", "停止放歌", "关掉音乐", "关闭音乐", "别放了", "不要放了", "停止"
     };
+    private static final String[] MUSIC_NEXT = {
+            "下一首", "下一首歌", "下一曲", "下首歌", "切歌", "换一首", "换首歌", "换一首歌"
+    };
+    private static final String[] MUSIC_PREV = {
+            "上一首", "上一首歌", "上一曲", "上首歌"
+    };
 
     private static final String[] VOL_UP = {
             "声音大一点", "声音大点", "大声一点", "大声点", "音量大一点", "音量调大", "音量调大一点",
@@ -166,6 +172,8 @@ final class LiteQuick {
         if (inSet(t, MUSIC_PAUSE)) { c = new Cmd(); c.kind = K_MUSIC; c.action = "pause"; return c; }
         if (inSet(t, MUSIC_RESUME)) { c = new Cmd(); c.kind = K_MUSIC; c.action = "resume"; return c; }
         if (inSet(t, MUSIC_STOP)) { c = new Cmd(); c.kind = K_MUSIC; c.action = "stop"; return c; }
+        if (inSet(t, MUSIC_NEXT)) { c = new Cmd(); c.kind = K_MUSIC; c.action = "next"; return c; }
+        if (inSet(t, MUSIC_PREV)) { c = new Cmd(); c.kind = K_MUSIC; c.action = "prev"; return c; }
 
         // 2) 音量
         if (inSet(t, VOL_UP)) { c = new Cmd(); c.kind = K_VOLUME; c.action = "up"; c.value = -1; return c; }

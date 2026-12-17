@@ -68,7 +68,7 @@ App 内 `startMuteLoop()` 每 **120ms** 重置 genie 组为 0（genie 每次播�
 
 上面那套是「原厂天猫精灵当唤醒/ASR + 大模型」的完整版。**精简版**是另起炉灶的独立 App：
 本地 sherpa-onnx KWS 唤醒「小智小智」→ 小智云协议（OTA→WSS→Opus 双向）→ 直接对接小智云端，
-**不需要原厂 genie、不需要大模型服务器**，只保留最常用的动作（点歌/切歌、开应用、音量、报时、回桌面）；
+**不需要原厂 genie、不需要大模型服务器**，保留最常用的动作（点歌/歌单/我喜欢的/最近播放/切歌、开应用、音量、报时、回桌面）；
 带**连续对话**（照 phone-assistant / `xiaozhi-assistant` 抄的 90s 会话 + 自动续听）、**本地零模型快答**（freefall 思路）、
 **warm 低延迟播报**、**开机自启**。
 不装 `com.cc10.assistant` 也能单独跑，对 1GB 内存的 CC10 更轻（APK ~29.7MB，Opus 同样走原生 `libopus.so`）。
@@ -79,8 +79,8 @@ lite/
     LiteService.java      前台服务：生命周期、应用解析/打开、音量(STREAM_ALARM)、快答 TTS 缓存/播放、调试入口、状态行
     XiaozhiBridge.java    状态机：唤醒→暂停音乐→听音→上行→等回复→TTS→续听/回 KWS（会话截止、MCP 工具调用、六钟计时）
     LiteQuick.java        本地零模型快答白名单解析（音乐/音量/开应用/回桌面/报时）+ 固定文案
-    LiteTools.java        7 个 MCP 工具：music_play / music_control / app_open / app_list / volume / time_now / home
-    LiteMusic.java        Meow Music (/stream_pcm) 点歌，MediaPlayer STREAM_ALARM，支持 pause/resume/stop
+    LiteTools.java        8 个 MCP 工具：music_play / music_playlist / music_control / app_open / app_list / volume / time_now / home
+    LiteMusic.java        Meow Music 播放器：单曲 /stream_pcm、歌单/我喜欢 /api/user/playlists、最近播放 /api/history、队列+预取切歌，MediaPlayer STREAM_ALARM
     MainActivity.java     深色状态页 + 打字发送 + 「连续对话 开/关」开关
     BootReceiver.java     开机自启（BOOT_COMPLETED / QUICKBOOT_POWERON）+ 确保无线 adb 5555
     OpusCodec/WsClient/XiaozhiClient/OtaClient/XzRecorder/XzPlayer/Kws/KwsModel/WakeWords  复用完整版底层（只改 package）
@@ -96,6 +96,16 @@ lite/
   `VOICE_RECOGNITION` 录 16k/4 通道，小智听音若也用该源，上行音频会被处理坏、云端把说话识别成「嗯不。」「我。」→
   刚唤醒就回一句并回待命。`XzRecorder` 已改为优先 `MIC`（与 KWS 同源，实测扬声器回放「现在几点了」可正确识别）。
   另：`am force-stop com.alibaba.ailabs.genie.smartapp` 后系统会立刻把它重新拉起，占麦依旧。
+- **音乐服务器（MeowMusicServer `http://192.168.2.221:2233`，照完整版 CC10 接入）**：
+  - 单曲点歌 `music_play` → `GET /stream_pcm?song=&singer=` 取 `audio_url` 播放；
+  - 歌单/收藏/最近播放 `music_playlist` → 带 `X-Device-Token: <music_token>` 调 `GET /api/user/playlists`
+    （按歌单名/歌手名模糊匹配：周杰伦 179 首、王菲、张学友、刘德华、王杰、Beyond、程响、我喜欢…；
+    「我喜欢的/收藏」→ 名字含「喜欢」的歌单；「最近播放/最近常听」→ `GET /api/history?limit=30` 的 `recent`）；
+  - 队列连播：一首播完自动下一首，起播后后台 `prefetch` 预取下一首地址，切歌 `instant start`（服务端解析缓存过就秒切）；
+  - 控制 `music_control`：pause / resume / stop / next / prev（「下一首/上一首/切歌/换一首」同时进本地快答）；
+  - `music_token` 在 SharedPreferences（`xz.xml`）里：Meow Music 网页「设备管理」绑定 CC10 后的设备 token，
+    用 `am start-foreground-service -n com.cc10.xiaozhi/.LiteService --es xz_music_token <token>` 写入并重建播放器；
+    状态行显示 `music=playing: 王菲 - 嘿 [1/6 王菲]  token=on`。
 - **放歌时唤醒防回环**：唤醒若音乐在播 → 先 `pause()`（prepare 中也算）；10s/30s 无人声超时自动 `resume()`；
   真识别到话则保持暂停；TTS 后若音乐仍在播（`musicBusy`）**不做 follow-up 续听**，直接回 KWS 待命，
   否则麦克风全是歌声 → 云端反复识别「嗯。」死循环。
@@ -124,7 +134,8 @@ lite/
   过滤 `com.alibaba*/com.aliyun*/com.ailabs*/com.aligenie*`；别名命中时播报用别名原文（如「红果短剧」）。
 - 调试入口（`am start-foreground-service -n com.cc10.xiaozhi/.LiteService …`）：
   `--es xz_text "…"` 打字直达云端、`--ez xz_wake_now true` 模拟唤醒、`--ez xz_status true` 状态行（含 `cont=on/off session=Ns`）、
-  `--es xz_audio_file <16k s16le pcm>` 文件当麦克风上行（要求待命态）、`--es xz_kws_file <wav>` 离线测唤醒、`--es xz_play_wav <wav>` 从喇叭放（测放歌中唤醒/续听轮说话）。
+  `--es xz_audio_file <16k s16le pcm>` 文件当麦克风上行（要求待命态）、`--es xz_kws_file <wav>` 离线测唤醒、`--es xz_play_wav <wav>` 从喇叭放（测放歌中唤醒/续听轮说话）、
+  `--es xz_music_token <token>` 写音乐服务器设备 token、`--es xz_music_playlist <歌单/歌手>` 直接测歌单播放。
 - 构建环境（本机 `E:/cc10-build`）：JDK17、`bt/android-10`（d8/aapt2/zipalign/apksigner）、平台 android-8.1.0、sherpa-onnx jar+so、zig 0.13.0 交叉编 `libxzopus.so`。
 - 实测（CC10 `192.168.2.230:5555`，包 29.7MB，12-17）：
   - 连续对话：`xz_audio_file q_open.pcm`（打开设置）→ 本地 `open(设置)` → `quick done 1666ms` → `follow-up in 400ms (session left 88s)` → `listen start follow-up` → 10s 无人 → `listen timeout follow=true | 续听沉默` → 回 KWS（`session=0`）。
@@ -132,6 +143,12 @@ lite/
   - 快答防重复：`声音大一点` → 本地 `volume(up)` 一次，`STREAM_ALARM 30→40`（仅 +10），云端晚到的 `tools/call` 被回「已由本地直接执行…」。
   - 放歌快答：`播放晴天` → 唤醒（`wake: music paused ok=true`）→ 喇叭 `q_resume.wav`（继续播放）→ `xz quick: 继续播放。 -> music(resume)`、`quick done 1869ms spoken=true`、`no follow-up: music playing`、`music=playing: 晴天`；
     `q_pause.wav`（暂停播放）→ `music(pause)` 本地确认 + 续听。
+  - 音乐服务器歌单（20:14–20:18）：设备 token `xz_music_token` 写入后 `music=playing: 王菲 - 嘿 [1/6 王菲] token=on`；
+    `xz_music_playlist 周杰伦` → `music playlist: 周杰伦 -> 周杰伦 (179 songs)` → `[1/179] 发如雪` → `prefetched [1]: 晴天` → `music started`；
+    `我喜欢的` → 我喜欢 4 首；`最近播放` → 15 首；不存在 → 列出 `我喜欢、王杰、Beyond、张学友、周杰伦、刘德华、程响、王菲、最近播放`；
+    打字「我想听王菲的歌单」→ 云端调 `music_playlist {"name":"王菲"}` → `[1/6] 王菲 - 嘿`；
+    `xz_audio_file q_next.pcm`（待命态直接注入）→ `xz quick: 下一首。 -> music(next)` → `[2/59] Beyond - 海阔天空`（`url prefetched, instant start`）→ `quick done 1435ms`；
+    云端 `music_control pause` → `music=paused [2/59 Beyond]` → 注入 `q_resume.pcm` → `music(resume)` → `music=playing: Beyond - 海阔天空 [2/59 Beyond]`。
   - 开机自启：`dumpsys package com.cc10.xiaozhi` 已列出 `BOOT_COMPLETED` + `QUICKBOOT_POWERON`、`RECEIVE_BOOT_COMPLETED: granted=true`（BootReceiver 已编译进包，待真机重启复验）。
 
 ## 目录

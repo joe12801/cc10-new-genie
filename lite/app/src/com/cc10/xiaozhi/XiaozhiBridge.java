@@ -768,6 +768,7 @@ final class XiaozhiBridge {
                 if ("pause".equals(q.action)) return svc.music.isActive();
                 if ("resume".equals(q.action)) return svc.music.isPaused();
                 if ("stop".equals(q.action)) return svc.music.isActive();
+                if ("next".equals(q.action) || "prev".equals(q.action)) return svc.music.isActive();
             } catch (Throwable e) {
                 return false;
             }
@@ -800,6 +801,10 @@ final class XiaozhiBridge {
                         if ("pause".equals(q.action) && svc.music.isPaused()) {
                             // 唤醒时已先暂停：直接本地回执，不再重复 pause
                             say = "已暂停播放。";
+                        } else if ("next".equals(q.action) || "prev".equals(q.action)) {
+                            String r = svc.musicControl(q.action);
+                            if (r.startsWith("下一首") || r.startsWith("上一首")) say = "好的。";
+                            else cloudFallback = true;   // 已经最后一首 / 没在放：交云端说清楚
                         } else {
                             String r = svc.musicControl(q.action);
                             if (r.startsWith("已暂停") || r.startsWith("继续播放") || r.startsWith("已停止")) {

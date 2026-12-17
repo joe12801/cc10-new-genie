@@ -169,6 +169,18 @@ public class LiteService extends Service {
                 }
             }, "xz-debug-kws").start();
         }
+        if (i.hasExtra("xz_music_token")) {
+            setMusicToken(i.getStringExtra("xz_music_token"));
+        }
+        if (i.hasExtra("xz_music_playlist")) {
+            final String n = i.getStringExtra("xz_music_playlist");
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    String r = musicPlayByName(n);
+                    Log.i(TAG, "lite debug music_playlist: " + r);
+                }
+            }, "xz-debug-playlist").start();
+        }
     }
 
     /** 调试：用喇叭（STREAM_ALARM）放一段 16k 单声道 16bit wav，用来验证放歌时 KWS 还能不能听到唤醒词。 */
@@ -407,6 +419,21 @@ public class LiteService extends Service {
         return "正在播放：" + (d.length() > 0 ? d : song);
     }
 
+    /** 播放音乐服务器上的歌单：歌手歌单（周杰伦/王菲…）、我喜欢的、最近播放。 */
+    String musicPlayByName(String name) {
+        if (music == null) return "音乐播放器没准备好。";
+        String n = name == null ? "" : name.trim();
+        if (n.length() == 0) return "没说要播放哪个歌单。";
+        java.util.List<LiteMusic.Track> list = music.loadPlaylist(n);
+        if (list == null || list.isEmpty()) {
+            String names = music.playlistNamesText();
+            return "没有找到歌单「" + n + "」" + (names.length() > 0 ? "，现有歌单：" + names : "") + "。";
+        }
+        if (!music.playQueue(list, 0, n)) return "歌单播放失败。";
+        String d = music.describe();
+        return "正在播放歌单「" + n + "」，共" + list.size() + "首，第一首：" + (d.length() > 0 ? d : "请稍候");
+    }
+
     String musicControl(String action) {
         if (music == null) return "音乐播放器没准备好。";
         if ("pause".equals(action)) {
@@ -426,7 +453,26 @@ public class LiteService extends Service {
             }
             return "现在没有在播放音乐。";
         }
-        return "不支持的操作：" + action + "，只支持 pause / resume / stop。";
+        if ("next".equals(action)) {
+            if (!music.isActive()) return "现在没有在播放音乐。";
+            if (music.next()) return "下一首：" + music.describe();
+            return "已经是最后一首了。";
+        }
+        if ("prev".equals(action)) {
+            if (!music.isActive()) return "现在没有在播放音乐。";
+            if (music.prev()) return "上一首：" + music.describe();
+            return "现在没有可以切换的歌曲。";
+        }
+        return "不支持的操作：" + action + "，只支持 pause / resume / stop / next / prev。";
+    }
+
+    /** 设置音乐服务器设备 token（Meow Music 网页「设备管理」绑定的 CC10 token）并重建播放器。 */
+    void setMusicToken(String tok) {
+        if (tok == null) return;
+        setCfg("music_token", tok.trim());
+        try { if (music != null) music.release(); } catch (Throwable ignored) {}
+        music = new LiteMusic(am, cfg("music_url", "http://192.168.2.221:2233"), cfg("music_token", ""));
+        Log.i(TAG, "lite music token updated len=" + cfg("music_token", "").length());
     }
 
     // ------------------------------------------------------------ 工具实现：应用
@@ -698,7 +744,8 @@ public class LiteService extends Service {
         sb.append("语音：").append(b == null ? "未启动" : XiaozhiBridge.stateName(b.state)
                 + (b.enabled ? "" : "（已禁用）"));
         if (b != null && b.wakeWord != null) sb.append("  唤醒词：").append(b.wakeWord);
-        sb.append("\n音乐：").append(music == null ? "无" : music.stateText());
+        sb.append("\n音乐：").append(music == null ? "无" : music.stateText()
+                + "  token=" + music.tokenState());
         if (b != null) sb.append("  连续对话：").append("1".equals(cfg("xz_continue", "1")) ? "开" : "关");
         if (b != null && b.lastStt != null && b.lastStt.length() > 0) sb.append("\n上次听到：").append(b.lastStt);
         if (b != null && b.lastReply != null && b.lastReply.length() > 0) sb.append("\n上次回答：").append(b.lastReply);

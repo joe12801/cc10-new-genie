@@ -4,14 +4,15 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * 精简版小智的 MCP 工具集（7 个）：
- *   music_play    点歌并播放
- *   music_control 暂停 / 继续 / 停止
- *   app_open      打开应用
- *   app_list      列出常用应用
- *   volume        音量
- *   time_now      当前时间
- *   home          回到桌面
+ * 精简版小智的 MCP 工具集（8 个）：
+ *   music_play     点一首歌并播放
+ *   music_playlist 播放音乐服务器上的歌单（歌手歌单 / 我喜欢 / 最近播放）
+ *   music_control  暂停 / 继续 / 停止 / 下一首 / 上一首
+ *   app_open       打开应用
+ *   app_list       列出常用应用
+ *   volume         音量
+ *   time_now       当前时间
+ *   home           回到桌面
  *
  * 工具都返回一句给云端 LLM 看的中文结果，云端会把结果念给用户听。
  */
@@ -51,15 +52,22 @@ final class LiteTools {
             p.put("song", obj("song", "string", "歌名，例如：晴天、稻香"));
             p.put("singer", obj("singer", "string", "歌手名，可选，例如：周杰伦"));
             arr.put(tool("music_play",
-                    "点歌并立即播放。用户说想听某首歌、放首歌、来一首XX时调用。",
+                    "点一首具体的歌并立即播放。用户说想听某首歌、来一首XX时调用；如果是想听某歌手的歌单/全部歌曲、我喜欢的、最近播放，用 music_playlist。",
                     schema(p, new JSONArray().put("song"))));
+
+            // 1b. music_playlist
+            JSONObject plp = new JSONObject();
+            plp.put("name", obj("name", "string", "歌单名或歌手名，例如：周杰伦、王菲、我喜欢、最近播放"));
+            arr.put(tool("music_playlist",
+                    "播放音乐服务器里的歌单（连播整个歌单，可切下一首/上一首）：歌手歌单（如周杰伦、王菲、张学友）、我喜欢的、最近播放。用户说想听某歌手的歌、播放我喜欢的、放歌单、最近常听时调用。",
+                    schema(plp, new JSONArray().put("name"))));
 
             // 2. music_control
             JSONObject mc = new JSONObject();
             mc.put("action", new JSONObject().put("type", "string")
-                    .put("enum", new JSONArray().put("pause").put("resume").put("stop"))
-                    .put("description", "pause 暂停；resume 继续播放；stop 停止播放"));
-            arr.put(tool("music_control", "控制正在播放的音乐：暂停、继续、停止。", schema(mc, new JSONArray().put("action"))));
+                    .put("enum", new JSONArray().put("pause").put("resume").put("stop").put("next").put("prev"))
+                    .put("description", "pause 暂停；resume 继续播放；stop 停止播放；next 下一首；prev 上一首"));
+            arr.put(tool("music_control", "控制正在播放的音乐：暂停、继续、停止、下一首、上一首。", schema(mc, new JSONArray().put("action"))));
 
             // 3. app_open
             JSONObject ap = new JSONObject();
@@ -101,6 +109,11 @@ final class LiteTools {
                     singer = "";
                 }
                 return svc.musicPlay(song, singer);
+            }
+            if ("music_playlist".equals(name)) {
+                String n = args.optString("name", "").trim();
+                if (n.length() == 0) return "没说要播放哪个歌单，请再问一下用户想听谁歌单或哪首歌。";
+                return svc.musicPlayByName(n);
             }
             if ("music_control".equals(name)) {
                 return svc.musicControl(args.optString("action", "").trim());
