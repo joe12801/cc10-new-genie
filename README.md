@@ -91,6 +91,10 @@ lite/
 - **放歌时唤醒防回环**：唤醒若音乐在播 → 先 `pause()`（prepare 中也算）；10s/30s 无人声超时自动 `resume()`；
   真识别到话则保持暂停；TTS 后若音乐仍在播（`musicBusy`）**不做 follow-up 续听**，直接回 KWS 待命，
   否则麦克风全是歌声 → 云端反复识别「嗯。」死循环。
+- **连续对话默认关闭**（`xz_continue` 默认 `0`，设 `1` 才开）：开着时播报尾音/环境音被云端识别成「嗯。」会自说自话停不下来（12-17 18:49 实测）。
+- **播报中可打断**：TTS 期间同时跑 KWS，再喊一声「小智小智」→ `barge-in wake` 立刻停播、`abort` 旧轮次、重新开麦听（10s 无人声超时回待命）。
+- **语气词过滤**：只有语气词/噪音的 stt（嗯/哦/啊/嗯嗯…长度≤3）直接丢弃 `abort("noise")` 回待命，不触发 LLM 闲聊。
+- **界面**（`MainActivity`，手机 App 风格）：沉浸全屏 + 按状态变色的呼吸球（待命蓝/唤醒青/听绿/思考黄/说话紫）+ 你/小智对话气泡 + 能力标签 + 底部输入栏；点球=模拟唤醒。
 - 应用解析：`LiteService.APP_ALIAS` 别名表 + `CATEGORY_LAUNCHER/LEANBACK_LAUNCHER` 动态列表模糊匹配，
   过滤 `com.alibaba*/com.aliyun*/com.ailabs*/com.aligenie*`；别名命中时播报用别名原文（如「红果短剧」）。
 - 调试入口（`am start-foreground-service -n com.cc10.xiaozhi/.LiteService …`）：

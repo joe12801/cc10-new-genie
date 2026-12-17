@@ -284,6 +284,22 @@ final class XiaozhiBridge {
         if (k != null) k.stop();
     }
 
+    /** 播报期间同时听唤醒词：用户喊「小智小智」可随时打断它的话。 */
+    private void startBargeKws() {
+        if (stopped || !enabled || state != S_SPEAKING) return;
+        XiaozhiClient c = client;
+        if (c == null || !c.isReady()) return;
+        if (kws != null && kws.isRunning()) return;
+        final Kws k = new Kws(ctx, new Kws.Callback() {
+            @Override public void onKeyword(String kw) {
+                onKwsHit(kw);
+            }
+        });
+        kws = k;
+        boolean ok = k.start(wakeWord);
+        if (!ok) Log.w(TAG, "xz barge kws start failed");
+    }
+
     /** 调试入口：不等真实唤醒词命中，直接模拟一次唤醒。 */
     void debugWake() {
         onKwsHit(wakeWord);
@@ -292,8 +308,28 @@ final class XiaozhiBridge {
     private void onKwsHit(String kw) {
         long now = SystemClock.elapsedRealtime();
         if (now - lastWakeAt < 1500) return;
-        if (state != S_READY) {
-            Log.i(TAG, "xz kws hit ignored state=" + state);
+        int st = state;
+        if (st == S_THINKING || st == S_SPEAKING) {
+            // 说话/思考时也开着唤醒检测：用户再喊一声「小智小智」立刻掐掉当前播报重新听（打断）
+            lastWakeAt = now;
+            textTurn = false;
+            stopKws();
+            stopListening();
+            player.stop();
+            XiaozhiClient old = client;
+            if (old != null) old.abort();
+            state = S_WAKING;
+            Log.i(TAG, "xz barge-in wake: " + kw + " from=" + stateName(st));
+            ExecutorService ex0 = wakeExec;
+            if (ex0 != null && !ex0.isShutdown()) {
+                ex0.submit(new Runnable() {
+                    @Override public void run() { wakeFlow(); }
+                });
+            }
+            return;
+        }
+        if (st != S_READY) {
+            Log.i(TAG, "xz kws hit ignored state=" + st);
             return;
         }
         lastWakeAt = now;
@@ -529,10 +565,48 @@ final class XiaozhiBridge {
         if (c != null) c.stopListening();
     }
 
+    /**
+     * 只有语气词/噪音的识别结果（「嗯。」「哦。」「啊」这类）：多半是环境声、电视或自己播报的尾音，
+     * 云端却会当成人话接一句闲聊 → 开启连续对话时自说自话停不下来。直接丢弃回待命。
+     */
+    private static boolean isNoiseFiller(String t) {
+        if (t == null) return true;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < t.length(); i++) {
+            char ch = t.charAt(i);
+            if (Character.isLetterOrDigit(ch)) sb.append(ch);
+        }
+        String s = sb.toString();
+        if (s.length() == 0) return true;
+        if (s.length() > 3) return false;
+        final String fillers = "嗯哦噢啊呃额唉哎诶嘿哈呵嗷喔咩么嘛呀吧呢呐哪唔呜";
+        for (int i = 0; i < s.length(); i++) {
+            if (fillers.indexOf(s.charAt(i)) < 0) return false;
+        }
+        return true;
+    }
+
     private void onSpeechText(String text) {
         if (state != S_LISTENING) {
             // 已经超时回待命 / 被掐掉的旧轮次，服务端晚到的 stt 不接
             Log.i(TAG, "xz stt ignored state=" + state + ": " + text);
+            return;
+        }
+        if (!textTurn && isNoiseFiller(text)) {
+            Log.i(TAG, "xz stt filler ignored: " + text);
+            stopListening();
+            state = S_READY;
+            if (wakePausedMusic) {
+                wakePausedMusic = false;
+                try {
+                    if (svc.music != null && svc.music.isPaused() && svc.music.resume()) {
+                        Log.i(TAG, "xz stt filler: music resumed");
+                    }
+                } catch (Throwable ignored) {}
+            }
+            XiaozhiClient c0 = client;
+            if (c0 != null && c0.isReady()) c0.abort("noise");
+            startKws();
             return;
         }
         lastStt = text;
@@ -561,6 +635,7 @@ final class XiaozhiBridge {
         player.start(rate);
         state = S_SPEAKING;
         Log.i(TAG, "xz tts start rate=" + rate);
+        startBargeKws();
     }
 
     private void onTtsAudio(short[] pcm) {
@@ -590,7 +665,10 @@ final class XiaozhiBridge {
                 // 音乐在放（或正在起播）时不要续听：麦克风会一直把歌识别成「嗯。」，
                 // 云端一轮轮回「嗯嗯～」死循环（2026-12-17 实测踩过）。回待命态等唤醒词。
                 boolean musicBusy = svc.music != null && svc.music.isActive() && !svc.music.isPaused();
-                boolean cont = !"0".equals(svc.cfg("xz_continue", "1")) && !textTurn && !musicBusy;
+                // 连续对话默认关闭（xz_continue=1 才开）：实测开着时，播报尾音/环境杂音被云端
+                // 识别成「嗯。」会一轮接一轮自说自话（18:49 连续 80 秒），而且要每句都过云端 VAD。
+                // 默认一轮一唤醒，答完回 KWS 待命；想连聊再把 xz_continue 设成 1。
+                boolean cont = "1".equals(svc.cfg("xz_continue", "0")) && !textTurn && !musicBusy;
                 if (musicBusy) Log.i(TAG, "xz no follow-up: music playing");
                 textTurn = false;
                 try { Thread.sleep(cont ? 400 : 350); } catch (InterruptedException ignored) { return; }
