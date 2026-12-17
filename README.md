@@ -70,7 +70,7 @@ App 内 `startMuteLoop()` 每 **120ms** 重置 genie 组为 0（genie 每次播�
 本地 sherpa-onnx KWS 唤醒「小智小智」→ 小智云协议（OTA→WSS→Opus 双向）→ 直接对接小智云端，
 **不需要原厂 genie、不需要大模型服务器**，保留最常用的动作（点歌/歌单/我喜欢的/最近播放/切歌、开应用、音量、报时、回桌面）；
 带**连续对话**（照 phone-assistant / `xiaozhi-assistant` 抄的 90s 会话 + 自动续听）、**本地零模型快答**（freefall 思路）、
-**warm 低延迟播报**、**开机自启**、**悬浮球 + 悬浮对话面板**（照 phone-assistant 的 AssistantOverlay 移植）。
+**warm 低延迟播报**、**开机自启**、**悬浮球 + 悬浮对话面板**（照 phone-assistant 的 AssistantOverlay 移植）、**联网搜索**（Tavily，本地工具）。
 不装 `com.cc10.assistant` 也能单独跑，对 1GB 内存的 CC10 更轻（APK ~29.7MB，Opus 同样走原生 `libopus.so`）。
 
 ```
@@ -79,7 +79,7 @@ lite/
     LiteService.java      前台服务：生命周期、应用解析/打开、音量(STREAM_ALARM)、快答 TTS 缓存/播放、调试入口、状态行
     XiaozhiBridge.java    状态机：唤醒→暂停音乐→听音→上行→等回复→TTS→续听/回 KWS（会话截止、MCP 工具调用、六钟计时）
     LiteQuick.java        本地零模型快答白名单解析（音乐/音量/开应用/回桌面/重启设备/报时）+ 固定文案
-    LiteTools.java        9 个 MCP 工具：music_play / music_playlist / music_control / app_open / app_list / volume / time_now / home / device_reboot
+    LiteTools.java        10 个 MCP 工具：music_play / music_playlist / music_control / app_open / app_list / volume / time_now / home / device_reboot / tavily_search(联网搜索)
     LiteMusic.java        Meow Music 播放器：单曲 /stream_pcm、歌单/我喜欢 /api/user/playlists、最近播放 /api/history、队列+预取切歌，MediaPlayer STREAM_ALARM
     LiteOverlay.java      悬浮球 + 悬浮对话面板（TYPE_APPLICATION_OVERLAY，状态变色/拖动贴边/气泡/打字/麦克风按钮/6s 自动收起）
     MainActivity.java     深色状态页 + 打字发送 + 「连续对话 开/关」「悬浮球 开/关」开关
@@ -127,6 +127,16 @@ lite/
   云端 `tts/start` 一到直接写首帧；API 26+ 申请 `PERFORMANCE_MODE_LOW_LATENCY`，不支持退回普通模式；`finish()` 按 `playbackHeadPosition` 放完尾音。
 - **六钟打点**：每轮打一行 `xz latency turn#N 唤醒→开麦=… 开麦→识别=… 识别→首句=… 识别→起播=… 识别→首音=… 起播→首音=… 首音→念完=… 唤醒→首音=… | why`，
   同时存进 `status()` 的 `lastLatency`，用来对比快答/云端/续听各段耗时。
+- **联网搜索（Tavily，本地 MCP 工具 `tavily_search`）**：控制台「扩展能力 → 联网搜索」是小智官方 `web_search`（账号共用 50 次/月，
+  实测搜 `phone-assistant` 返回中文 SEO 文、效果一般）；另外在 Lite 里加了一个本地工具 `tavily_search`（参数 `query` / 可选 `max_results` 默认 5），
+  由设备直连 `POST https://api.tavily.com/search`（`search_depth=basic`、`include_answer=true`，Connect 4s / Read 12s），
+  返回「综合回答 + 前 N 条 标题/来源/摘要」给云端 LLM 用粤语口语总结。工具描述写了「用户说联网搜索/上网搜/帮我搜/查网上资料时优先调用」，
+  实测云端优先选 `tavily_search` 而不是内置 `web_search`。
+  Tavily Key 存在 `xz.xml` 的 `tavily_key`（**不进 git**，公开仓库），写入：
+  `am start-foreground-service -n com.cc10.xiaozhi/.LiteService --es xz_tavily_key tvly-xxx`；
+  没配 key 时工具返回「还没配置联网搜索的密钥（Tavily API Key）…」不报错。
+  控制台侧 `https://xiaozhi.me/console/agents` → 天猫精灵-CC10 → 配置 → 扩展能力 → 官方服务「联网搜索」保持勾选
+  （保存走 `POST /api/agents/2860681/config`，`mcp_endpoints` 含 `123`=webSearch，另 `2`天气 `9`音乐 `101`新闻 `104`知识库）。
 - **重启设备本身（天猫精灵盒子）**：语音说「重启天猫精灵 / 重启小智 / 重启设备」→ 本地快答 `power(reboot)`：
   本地 TTS 念「好的，正在重启天猫精灵。」（固定文案已预热）→ 等 0.8s 尾音 → `su -c /system/bin/reboot`；
   打字/云端路径 `device_reboot` 工具 → 回「大约三秒后重启…」，3.5s 后 `su` 重启，让云端 TTS 确认语有机会播完。
@@ -153,7 +163,7 @@ lite/
 - 调试入口（`am start-foreground-service -n com.cc10.xiaozhi/.LiteService …`）：
   `--es xz_text "…"` 打字直达云端、`--ez xz_wake_now true` 模拟唤醒、`--ez xz_status true` 状态行（含 `cont=on/off session=Ns overlay=on/off`）、
   `--es xz_audio_file <16k s16le pcm>` 文件当麦克风上行（要求待命态）、`--es xz_kws_file <wav>` 离线测唤醒、`--es xz_play_wav <wav>` 从喇叭放（测放歌中唤醒/续听轮说话）、
-  `--es xz_music_token <token>` 写音乐服务器设备 token、`--es xz_music_playlist <歌单/歌手>` 直接测歌单播放、
+  `--es xz_music_token <token>` 写音乐服务器设备 token、`--es xz_tavily_key <tvly-xxx>` 写 Tavily 联网搜索 Key、`--es xz_music_playlist <歌单/歌手>` 直接测歌单播放、
   `--ez xz_reboot true` 直接测重启设备、`--ez xz_float true/false` 开关悬浮球。
 - 构建环境（本机 `E:/cc10-build`）：JDK17、`bt/android-10`（d8/aapt2/zipalign/apksigner）、平台 android-8.1.0、sherpa-onnx jar+so、zig 0.13.0 交叉编 `libxzopus.so`。
 - 实测（CC10 `192.168.2.230:5555`，包 29.7MB，12-17）：
@@ -174,6 +184,10 @@ lite/
     - ROM 拦截：重启后 `BOOT_COMPLETED` 投递到 `com.cc10.xiaozhi/.BootReceiver` 被系统丢弃（`process is not permitted` / `am_broadcast_discard_app`），
       BootReceiver 未执行 → 加 `service.d/cc10_xiaozhi.sh` 后再次重启，**无需手工操作**：`am_proc_start ... com.cc10.xiaozhi/.LiteService`（20:49:01）、服务就绪待命；
     - 云端工具：`xz_text '重启天猫精灵'` → `tool> device_reboot {} (37ms) -> 好的，大约三秒后重启天猫精灵设备…` → 回复「好喔，天猫精灵马上重启啦」→ 重启后脚本又自动拉起，`lite status: state=standby … cont=on session=0 music=idle`。
+  - 联网搜索（12-17 21:44–21:52 真机复验）：
+    - 控制台侧确认官方「联网搜索」已启用（`mcp_endpoints` 含 `123`，保存 `POST /api/agents/2860681/config` 成功）；打字「联网搜索 phone-assistant」→ 官方 `web_search {"search_query":"phone-assistant"}`（`monthly_usage:6`，5 条结果，返回的是「智能手机助手英语」等泛结果）。
+    - 写入 Tavily Key 后同句再测：`xz< mcp tools/call tavily_search {"query":"phone-assistant"}` → `lite tavily search ok q=phone-assistant n=5 2932ms` → 回粤语「phone-assistant 就係 AI 電話助手，用人工智能幫你接電話同打電話嘅軟件…」，云端优先选了本地 `tavily_search`。
+    - 语音路径（`xz_wake_now` + 喇叭 `t_search.wav`「联网搜索 phone assistant」，当时 STREAM_ALARM 仅 8% 太小声听不到，调到 50% 后）→ `xz stt: 联网搜索 don assistant 。` → 同样调 `tavily_search` 并粤语作答；`phone` 被云端 ASR 听成 `don` 属识别问题，不影响搜索链路。
   - 悬浮球（12-17 21:03–21:09 真机复验，设备 1280x800 / density 1）：
     - 挂载：`lite overlay: attached`，`dumpsys window windows` 见 `Window{… com.cc10.xiaozhi} appop=SYSTEM_ALERT_WINDOW`，状态行 `overlay=on`；桌面/系统设置上面都能看到右侧 84px 蓝色双眼球；
     - 点球：`input tap` 球心 → 面板升起 + `xz wake hit: 小智小智` → `listen start`，面板里绿波纹麦克风 + 「在听…」；

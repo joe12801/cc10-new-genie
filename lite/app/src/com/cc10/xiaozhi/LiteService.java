@@ -15,9 +15,14 @@ import android.os.Build;
 import android.os.IBinder;
 import android.util.Log;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -208,6 +213,12 @@ public class LiteService extends Service {
         }
         if (i.hasExtra("xz_music_token")) {
             setMusicToken(i.getStringExtra("xz_music_token"));
+        }
+        if (i.hasExtra("xz_tavily_key")) {
+            String k = i.getStringExtra("xz_tavily_key");
+            if (k != null) setCfg("tavily_key", k.trim());
+            String v = cfg("tavily_key", "");
+            Log.i(TAG, "lite debug tavily key set len=" + v.length() + " head=" + v.substring(0, Math.min(8, v.length())));
         }
         if (i.hasExtra("xz_reboot")) {
             new Thread(new Runnable() {
@@ -813,6 +824,95 @@ public class LiteService extends Service {
         return "现在是" + c.get(Calendar.YEAR) + "年" + (c.get(Calendar.MONTH) + 1) + "月"
                 + c.get(Calendar.DAY_OF_MONTH) + "日，星期" + wd[c.get(Calendar.DAY_OF_WEEK) - 1]
                 + "，" + h + "点" + (mi < 10 ? "0" + mi : String.valueOf(mi)) + "分。";
+    }
+
+    // ------------------------------------------------------------ 联网搜索（Tavily，本地 MCP 工具）
+
+    /**
+     * 用 Tavily Search API 联网搜索，返回给云端 LLM 总结给用户听的结果文本。
+     * 配置：xz.xml 的 tavily_key（adb: --es xz_tavily_key tvly-xxx 写入，不进 git）。
+     * 相比控制台自带「联网搜索」（50 次/月），本地直连 Tavily 不限次、结果更适合查项目/技术资料。
+     */
+    String webSearch(String query, int maxResults) {
+        String q = query == null ? "" : query.trim();
+        if (q.length() == 0) return "没说要搜索什么内容，请再问一下用户想搜什么。";
+        String key = cfg("tavily_key", "").trim();
+        if (key.length() == 0) return "还没配置联网搜索的密钥（Tavily API Key），现在没法联网搜索。";
+        int n = maxResults <= 0 ? 5 : Math.min(maxResults, 8);
+        HttpURLConnection c = null;
+        long t0 = System.currentTimeMillis();
+        try {
+            JSONObject body = new JSONObject();
+            body.put("query", q);
+            body.put("search_depth", "basic");
+            body.put("max_results", n);
+            body.put("include_answer", true);
+            byte[] payload = body.toString().getBytes("UTF-8");
+            c = (HttpURLConnection) new URL("https://api.tavily.com/search").openConnection();
+            c.setConnectTimeout(4000);
+            c.setReadTimeout(12000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            c.setRequestProperty("Authorization", "Bearer " + key);
+            OutputStream os = c.getOutputStream();
+            os.write(payload);
+            os.flush();
+            os.close();
+            int code = c.getResponseCode();
+            InputStream is = code == 200 ? c.getInputStream() : c.getErrorStream();
+            String text = readAllText(is);
+            if (code != 200) {
+                Log.w(TAG, "lite tavily http=" + code + " " + cut(text, 200));
+                return "联网搜索失败（HTTP " + code + "）：" + cut(text, 200);
+            }
+            JSONObject j = new JSONObject(text);
+            JSONArray arr = j.optJSONArray("results");
+            StringBuilder sb = new StringBuilder();
+            sb.append("联网搜索「").append(q).append("」的结果：");
+            String ans = j.optString("answer", "").trim();
+            if (ans.length() > 0) sb.append("\n综合回答：").append(cut(ans, 420));
+            int cnt = 0;
+            if (arr != null) {
+                for (int i = 0; i < arr.length() && cnt < n; i++) {
+                    JSONObject r = arr.optJSONObject(i);
+                    if (r == null) continue;
+                    String title = r.optString("title", "").trim();
+                    String url = r.optString("url", "").trim();
+                    String cont = r.optString("content", "").replace('\n', ' ').replace('\r', ' ').trim();
+                    if (title.length() == 0 && cont.length() == 0) continue;
+                    cnt++;
+                    sb.append("\n").append(cnt).append(". ").append(cut(title, 80));
+                    if (url.length() > 0) sb.append("\n   来源：").append(cut(url, 160));
+                    if (cont.length() > 0) sb.append("\n   摘要：").append(cut(cont, 200));
+                }
+            }
+            if (cnt == 0 && ans.length() == 0) return "没搜到「" + q + "」相关的网页结果。";
+            sb.append("\n（共 ").append(cnt).append(" 条网页结果。请用粤语口语简短总结给用户，不要念出链接）");
+            Log.i(TAG, "lite tavily search ok q=" + q + " n=" + cnt + " " + (System.currentTimeMillis() - t0) + "ms");
+            return sb.toString();
+        } catch (Exception e) {
+            Log.w(TAG, "lite tavily search err: " + e);
+            return "联网搜索出错：" + e.getMessage();
+        } finally {
+            if (c != null) { try { c.disconnect(); } catch (Exception ignored) {} }
+        }
+    }
+
+    private static String readAllText(InputStream is) throws Exception {
+        if (is == null) return "";
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+        try { is.close(); } catch (Exception ignored) {}
+        return new String(bos.toByteArray(), "UTF-8");
+    }
+
+    private static String cut(String s, int max) {
+        if (s == null) return "";
+        s = s.trim();
+        return s.length() <= max ? s : s.substring(0, max) + "…";
     }
 
     // ------------------------------------------------------------ 给界面/调试用

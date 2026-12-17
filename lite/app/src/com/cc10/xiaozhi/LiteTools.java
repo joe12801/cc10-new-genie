@@ -4,7 +4,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * 精简版小智的 MCP 工具集（9 个）：
+ * 精简版小智的 MCP 工具集（10 个）：
  *   music_play     点一首歌并播放
  *   music_playlist 播放音乐服务器上的歌单（歌手歌单 / 我喜欢 / 最近播放）
  *   music_control  暂停 / 继续 / 停止 / 下一首 / 上一首
@@ -14,6 +14,7 @@ import org.json.JSONObject;
  *   time_now       当前时间
  *   home           回到桌面
  *   device_reboot  重启天猫精灵设备本身
+ *   tavily_search  联网搜索（Tavily API，查网上资料/项目/新闻）
  *
  * 工具都返回一句给云端 LLM 看的中文结果，云端会把结果念给用户听。
  */
@@ -96,6 +97,14 @@ final class LiteTools {
             arr.put(tool("device_reboot",
                     "重启天猫精灵设备本身（重启小智盒子/机器）。只在用户明确要求「重启天猫精灵 / 重启设备 / 重启小智 / 重启盒子」时调用。",
                     schema(null, null)));
+
+            // 9. tavily_search（联网搜索）
+            JSONObject ws = new JSONObject();
+            ws.put("query", obj("query", "string", "搜索关键词，尽量保留用户原话里的关键词（如 phone-assistant）"));
+            ws.put("max_results", obj("max_results", "integer", "返回结果条数，默认 5，最多 8"));
+            arr.put(tool("tavily_search",
+                    "联网搜索网页（Tavily）。用户说「联网搜索 / 上网搜 / 帮我搜 / 查一下网上的资料 / 搜某个项目、仓库、新闻」时优先调用本工具；它比内置搜索更准、不限次数。返回网页标题、链接和摘要，再根据结果回答用户。",
+                    schema(ws, new JSONArray().put("query"))));
         } catch (Exception e) {
             android.util.Log.w(TAG, "lite tools build failed: " + e);
         }
@@ -143,6 +152,9 @@ final class LiteTools {
             }
             if ("device_reboot".equals(name)) {
                 return svc.rebootSoon();
+            }
+            if ("tavily_search".equals(name)) {
+                return svc.webSearch(args.optString("query", "").trim(), args.optInt("max_results", 5));
             }
             return "没有这个工具：" + name;
         } catch (Throwable e) {
