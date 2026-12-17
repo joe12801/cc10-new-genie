@@ -205,6 +205,35 @@ public class AssistantService extends Service {
         if (wakeReady) { try { wakePool.play(wakeSoundId, 1.0f, 1.0f, 1, 0, 1.0f); } catch (Exception ignored) {} }
     }
 
+    /** 调试用：延迟 delayMs 后用喇叭（闹钟流，临时 70 档）播一段 16k 单声道 s16le PCM 文件。 */
+    void playPcmTest(final String p, final long delayMs, final String tag) {
+        new Thread(new Runnable() { public void run() {
+            try {
+                Thread.sleep(delayMs);
+                int testVol = Math.min(70, am.getStreamMaxVolume(AudioManager.STREAM_ALARM));
+                try { am.setStreamVolume(AudioManager.STREAM_ALARM, testVol, 0); } catch (Exception ignored) {}
+                java.io.FileInputStream in = new java.io.FileInputStream(p);
+                byte[] buf = new byte[3200];
+                android.media.AudioTrack tr = new android.media.AudioTrack(
+                        android.media.AudioManager.STREAM_ALARM, 16000,
+                        android.media.AudioFormat.CHANNEL_OUT_MONO,
+                        android.media.AudioFormat.ENCODING_PCM_16BIT,
+                        6400, android.media.AudioTrack.MODE_STREAM);
+                tr.play();
+                int k;
+                while ((k = in.read(buf)) > 0) tr.write(buf, 0, k);
+                in.close();
+                try { Thread.sleep(600); } catch (Exception ignored) {}
+                tr.stop();
+                tr.release();
+                try { am.setStreamVolume(AudioManager.STREAM_ALARM, alarmVol, 0); } catch (Exception ignored) {}
+                Log.i(TAG, tag + " played");
+            } catch (Throwable t) {
+                Log.w(TAG, tag + " err: " + t);
+            }
+        }}, "xz-play-test").start();
+    }
+
     /**
      * 2026-12-01 实测修正：setStreamVolume(stream, 0, 0) 并 **不会** 给该流打 Muted 标记。
      *
@@ -994,6 +1023,59 @@ public class AssistantService extends Service {
         if (i != null && i.hasExtra("xz_wake_now")) {
             Log.i(TAG, "xz wake injected");
             if (xz != null) xz.debugWake();
+        }
+        if (i != null && i.hasExtra("xz_audio_file")) {
+            // 调试：把一段 16k 单声道 s16le PCM 文件当麦克风上行（不占真实麦克风），验证云端 STT
+            final String p = i.getStringExtra("xz_audio_file");
+            Log.i(TAG, "xz audio file injected: " + p);
+            if (xz != null) xz.debugSendAudioFile(p);
+        }
+        if (i != null && i.hasExtra("xz_loop_test")) {
+            // 调试：模拟唤醒后，用喇叭（闹钟流）播一段 PCM，让真实麦克风去听，验证真实录音上行
+            final String p = i.getStringExtra("xz_loop_test");
+            Log.i(TAG, "xz loop test injected: " + p);
+            if (xz != null) xz.debugWake();
+            playPcmTest(p, 1000, "xz loop test");
+        }
+        if (i != null && i.hasExtra("xz_play_file")) {
+            // 调试：只播一段 PCM（不唤醒），配合 xz_mic_rec 录下麦克风听到的音频再送去识别
+            final String p = i.getStringExtra("xz_play_file");
+            Log.i(TAG, "xz play file injected: " + p);
+            playPcmTest(p, 700, "xz play file");
+        }
+        if (i != null && i.hasExtra("xz_mic_rec")) {
+            // 调试：用与上行线程相同的读帧方式录 5 秒存成 PCM（16k 单声道 s16le）
+            final String p = i.getStringExtra("xz_mic_rec");
+            Log.i(TAG, "xz mic rec start -> " + p);
+            new Thread(new Runnable() { public void run() {
+                try {
+                    XzRecorder r = new XzRecorder();
+                    if (!r.start()) { Log.w(TAG, "xz mic rec open failed"); return; }
+                    java.io.FileOutputStream out = new java.io.FileOutputStream(p);
+                    short[] frame = new short[OpusCodec.FRAME_SAMPLES];
+                    byte[] raw = new byte[OpusCodec.FRAME_SAMPLES * 2];
+                    int filled = 0, frames = 0;
+                    long t0 = android.os.SystemClock.elapsedRealtime();
+                    while (android.os.SystemClock.elapsedRealtime() - t0 < 5000) {
+                        int n = r.readFrame(frame, filled, frame.length - filled);
+                        if (n <= 0) continue;
+                        filled += n;
+                        if (filled < frame.length) continue;
+                        filled = 0;
+                        for (int k = 0; k < frame.length; k++) {
+                            raw[k * 2] = (byte) (frame[k] & 0xFF);
+                            raw[k * 2 + 1] = (byte) ((frame[k] >> 8) & 0xFF);
+                        }
+                        out.write(raw);
+                        frames++;
+                    }
+                    out.close();
+                    r.stop();
+                    Log.i(TAG, "xz mic rec done frames=" + frames);
+                } catch (Throwable t) {
+                    Log.w(TAG, "xz mic rec err: " + t);
+                }
+            }}, "xz-mic-rec").start();
         }
         if (i != null && i.hasExtra("xz_mic_test")) {
             // 不依赖云端连接，单独把本地唤醒跑 12 秒：看日志里的 xz kws level 判断麦克风有没有被占用

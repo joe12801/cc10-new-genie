@@ -395,14 +395,21 @@ final class XiaozhiBridge {
         Thread t = new Thread(new Runnable() {
             @Override public void run() {
                 short[] frame = new short[OpusCodec.FRAME_SAMPLES];
+                int filled = 0;
                 int frames = 0;
-                int peakAll = 0;
+                int peakLog = 0;
                 try {
                     while (listening && !stopped) {
-                        int n = rr.readFrame(frame);
+                        // AudioRecord.read 常常只返回一小块（实测 ~80 样本 = 5ms），
+                        // 必须攒满 320 样本（20ms）再编码：hello 里声明的就是 20ms 一帧，
+                        // 以前把 5ms 的零碎块直接丢给编码器，云端帧长不对，识别全是「嗯」。
+                        int n = rr.readFrame(frame, filled, frame.length - filled);
                         if (n <= 0) continue;
+                        filled += n;
+                        if (filled < frame.length) continue;
+                        filled = 0;
                         int peak = 0;
-                        for (int i = 0; i < n; i++) {
+                        for (int i = 0; i < frame.length; i++) {
                             int v = Math.abs(frame[i]);
                             if (v > peak) peak = v;
                         }
@@ -415,12 +422,13 @@ final class XiaozhiBridge {
                             listenTimeout();
                             break;
                         }
-                        short[] pcm = (n == frame.length) ? frame : Arrays.copyOf(frame, n);
-                        if (frames < 250) {
-                            if (peak > peakAll) peakAll = peak;
-                            if (++frames == 250) Log.i(TAG, "xz up level peak=" + peakAll);
+                        frames++;
+                        if (peak > peakLog) peakLog = peak;
+                        if (frames % 50 == 0) {
+                            Log.i(TAG, "xz up level peak=" + peakLog + " frames=" + frames);
+                            peakLog = 0;
                         }
-                        byte[] packet = uploadCodec.encode(pcm);
+                        byte[] packet = uploadCodec.encode(frame);
                         cc.sendAudio(packet);
                     }
                 } catch (Exception e) {
@@ -435,13 +443,77 @@ final class XiaozhiBridge {
         return true;
     }
 
+    /** 调试入口：把 16k 单声道 s16le PCM 文件当麦克风上行（实时节奏 20ms/帧），验证云端 STT 链路。 */
+    void debugSendAudioFile(final String path) {
+        final XiaozhiClient c = client;
+        if (c == null || !c.isReady()) {
+            Log.w(TAG, "xz audio file: ws not ready state=" + state);
+            return;
+        }
+        if (state != S_READY) {
+            Log.w(TAG, "xz audio file: busy state=" + state);
+            return;
+        }
+        stopKws();
+        listening = true;
+        textTurn = false;
+        followUpListen = false;
+        long now = SystemClock.elapsedRealtime();
+        listenStartAt = now;
+        lastVoiceAt = now;
+        state = S_LISTENING;
+        c.startListening("auto");
+        Log.i(TAG, "xz listen start file=" + path);
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                int frames = 0;
+                try {
+                    java.io.FileInputStream in = new java.io.FileInputStream(path);
+                    byte[] buf = new byte[OpusCodec.FRAME_SAMPLES * 2];
+                    short[] frame = new short[OpusCodec.FRAME_SAMPLES];
+                    long t0 = SystemClock.elapsedRealtime();
+                    while (listening && !stopped) {
+                        int got = 0;
+                        while (got < buf.length) {
+                            int k = in.read(buf, got, buf.length - got);
+                            if (k < 0) break;
+                            got += k;
+                        }
+                        if (got < buf.length) break;
+                        for (int i = 0; i < frame.length; i++) {
+                            frame[i] = (short) ((buf[i * 2] & 0xFF) | (buf[i * 2 + 1] << 8));
+                        }
+                        byte[] packet = uploadCodec.encode(frame);
+                        c.sendAudio(packet);
+                        frames++;
+                        long wait = t0 + frames * OpusCodec.FRAME_MS - SystemClock.elapsedRealtime();
+                        if (wait > 0) Thread.sleep(wait);
+                    }
+                    in.close();
+                } catch (Exception e) {
+                    Log.w(TAG, "xz up file err: " + e);
+                }
+                Log.i(TAG, "xz up file done frames=" + frames);
+                // 发完就收麦（等同用户说完），让服务端出 stt
+                if (listening) stopListening();
+                Log.i(TAG, "xz up end");
+            }
+        }, "xz-up");
+        t.setDaemon(true);
+        upThread = t;
+        t.start();
+    }
+
     /** 听了一会儿没人说话：收麦回待命，重新等唤醒词。 */
     private void listenTimeout() {
         if (state != S_LISTENING) return;
         stopListening();
         state = S_READY;
+        XiaozhiClient c = client;
+        // 告诉服务端这一轮不要了：否则它可能晚一拍把识别结果/TTS 推回来，
+        // 人已经回待命了还在那儿自己念（2026-12-17 实测出现过）。
+        if (c != null && c.isReady()) c.abort("silence");
         Log.i(TAG, "xz listen timeout -> standby");
-        final XiaozhiClient c = client;
         ExecutorService ex = wakeExec;
         if (ex != null && !ex.isShutdown() && c != null && c.isReady()) {
             ex.submit(new Runnable() {
@@ -469,21 +541,32 @@ final class XiaozhiBridge {
     }
 
     private void onSpeechText(String text) {
+        if (state != S_LISTENING) {
+            // 已经超时回待命 / 被掐掉的旧轮次，服务端晚到的 stt 不接
+            Log.i(TAG, "xz stt ignored state=" + state + ": " + text);
+            return;
+        }
         lastStt = text;
         Log.i(TAG, "xz stt: " + text);
-        if (state == S_LISTENING) {
-            stopListening();
-            state = S_THINKING;
-            Log.i(TAG, "xz -> thinking");
-        }
+        stopListening();
+        state = S_THINKING;
+        Log.i(TAG, "xz -> thinking");
     }
 
     private void onReplyText(String text) {
+        if (state != S_THINKING && state != S_SPEAKING) {
+            Log.i(TAG, "xz reply ignored state=" + state + ": " + text);
+            return;
+        }
         lastReply = text;
         Log.i(TAG, "xz reply: " + text);
     }
 
     private void onTtsStart(int rate) {
+        if (state != S_THINKING && state != S_LISTENING && state != S_SPEAKING) {
+            Log.i(TAG, "xz tts start ignored state=" + state);
+            return;
+        }
         if (state == S_LISTENING) stopListening();
         player.start(rate);
         state = S_SPEAKING;
@@ -491,10 +574,15 @@ final class XiaozhiBridge {
     }
 
     private void onTtsAudio(short[] pcm) {
+        if (state != S_SPEAKING) return;
         player.write(pcm);
     }
 
     private void onTtsStop() {
+        if (state != S_SPEAKING && state != S_THINKING && state != S_LISTENING) {
+            Log.i(TAG, "xz tts stop ignored state=" + state);
+            return;
+        }
         Log.i(TAG, "xz tts stop");
         final XiaozhiClient c = client;
         ExecutorService ex = wakeExec;

@@ -42,9 +42,18 @@ final class XzRecorder {
 
     /** 阻塞读一帧，返回实际样本数；出错或已停止返回 0。 */
     int readFrame(short[] frame) {
+        return readFrame(frame, 0, frame.length);
+    }
+
+    /**
+     * 往 frame[off..off+len) 里读，返回实际读到的样本数。
+     * 注意：AudioRecord.read 是「有数据就返回」，实测常只给 ~80 样本（5ms），
+     * 不一定读满 len；调用方要自己攒满 320 样本（20ms）再送 Opus 编码。
+     */
+    int readFrame(short[] frame, int off, int len) {
         AudioRecord r = record;
         if (r == null) return 0;
-        int n = r.read(frame, 0, frame.length);
+        int n = r.read(frame, off, len);
         return n > 0 ? n : 0;
     }
 

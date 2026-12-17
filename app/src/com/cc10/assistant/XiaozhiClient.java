@@ -210,10 +210,12 @@ final class XiaozhiClient {
         }
     }
 
-    void abort() {
+    void abort() { abort("wake_word_detected"); }
+
+    void abort(String reason) {
         if (!ready) return;
         try {
-            send(json("abort").put("reason", "wake_word_detected").toString());
+            send(json("abort").put("reason", reason).toString());
         } catch (Exception e) {
             Log.w(TAG, "xz abort err", e);
         }
