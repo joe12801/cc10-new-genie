@@ -78,15 +78,16 @@ lite/
   app/src/com/cc10/xiaozhi/
     LiteService.java      前台服务：生命周期、应用解析/打开、音量(STREAM_ALARM)、快答 TTS 缓存/播放、调试入口、状态行
     XiaozhiBridge.java    状态机：唤醒→暂停音乐→听音→上行→等回复→TTS→续听/回 KWS（会话截止、MCP 工具调用、六钟计时）
-    LiteQuick.java        本地零模型快答白名单解析（音乐/音量/开应用/回桌面/报时）+ 固定文案
-    LiteTools.java        8 个 MCP 工具：music_play / music_playlist / music_control / app_open / app_list / volume / time_now / home
+    LiteQuick.java        本地零模型快答白名单解析（音乐/音量/开应用/回桌面/重启设备/报时）+ 固定文案
+    LiteTools.java        9 个 MCP 工具：music_play / music_playlist / music_control / app_open / app_list / volume / time_now / home / device_reboot
     LiteMusic.java        Meow Music 播放器：单曲 /stream_pcm、歌单/我喜欢 /api/user/playlists、最近播放 /api/history、队列+预取切歌，MediaPlayer STREAM_ALARM
     MainActivity.java     深色状态页 + 打字发送 + 「连续对话 开/关」开关
     BootReceiver.java     开机自启（BOOT_COMPLETED / QUICKBOOT_POWERON）+ 确保无线 adb 5555
     OpusCodec/WsClient/XiaozhiClient/OtaClient/XzRecorder/XzPlayer/Kws/KwsModel/WakeWords  复用完整版底层（只改 package）
   app/jni/xzopus.c        JNI 包装（符号改为 Java_com_cc10_xiaozhi_OpusCodec_*）
   app/build.sh            打包脚本（javac→d8→aapt2→zip→zipalign→apksigner，产物 build/lite.apk）
-  scripts/deploy.sh       同步源码→构建→push→安装(-g)→force-stop→启动 LiteService
+  scripts/deploy.sh       同步源码→构建→push→安装(-g)→force-stop→启动 LiteService→装 service.d 自启脚本
+  scripts/cc10_xiaozhi.sh 开机自启 + 常驻守护（Magisk service.d，ROM 拦截 BOOT_COMPLETED 时的实际拉起方式）
   app/wake.wav            唤醒提示音（哔）
 ```
 
@@ -125,8 +126,16 @@ lite/
   云端 `tts/start` 一到直接写首帧；API 26+ 申请 `PERFORMANCE_MODE_LOW_LATENCY`，不支持退回普通模式；`finish()` 按 `playbackHeadPosition` 放完尾音。
 - **六钟打点**：每轮打一行 `xz latency turn#N 唤醒→开麦=… 开麦→识别=… 识别→首句=… 识别→起播=… 识别→首音=… 起播→首音=… 首音→念完=… 唤醒→首音=… | why`，
   同时存进 `status()` 的 `lastLatency`，用来对比快答/云端/续听各段耗时。
-- **开机自启**：`BootReceiver` 监听 `BOOT_COMPLETED` + `QUICKBOOT_POWERON`，收到后 `su` 确保 `persist.adb.tcp.port/service.adb.tcp.port = 5555`
-  并重启 adbd，再 `startForegroundService(LiteService)`；日志 `lite boot: onReceive <action>` / `lite boot: start service ok`。
+- **重启设备本身（天猫精灵盒子）**：语音说「重启天猫精灵 / 重启小智 / 重启设备」→ 本地快答 `power(reboot)`：
+  本地 TTS 念「好的，正在重启天猫精灵。」（固定文案已预热）→ 等 0.8s 尾音 → `su -c /system/bin/reboot`；
+  打字/云端路径 `device_reboot` 工具 → 回「大约三秒后重启…」，3.5s 后 `su` 重启，让云端 TTS 确认语有机会播完。
+  依赖 Magisk su 授权（本机已给 uid 10075 写 `policies policy=2`）；重启失败会记 `xz quick reboot: ok=false` 并回待命。
+- **开机自启**：APK 里的 `BootReceiver` 监听 `BOOT_COMPLETED` + `QUICKBOOT_POWERON`，但**这台 CC10 的 ROM 会拦截三方 App 开机广播拉起**：
+  logcat 实测 `BroadcastQueue: Unable to launch app com.cc10.xiaozhi for broadcast BOOT_COMPLETED: process is not permitted.`
+  + `am_broadcast_discard_app ... com.cc10.xiaozhi/.BootReceiver`，`onReceive` 不会执行。
+  实际生效的是 Magisk service.d 脚本 `lite/scripts/cc10_xiaozhi.sh`（`deploy.sh` 自动装到 `/data/adb/service.d/cc10_xiaozhi.sh`）：
+  等 `sys.boot_completed=1` 后 `am start-foreground-service -n com.cc10.xiaozhi/.LiteService`，首轮重试 10 次 + 之后每 20s 守护拉起；
+  日志 `lite boot: service.d start[ service]`（`log -p i -t CC10Assistant`）。BootReceiver 仍保留（换 ROM / 关掉拦截时可用）。
 - **播报中可打断**：TTS 期间同时跑 KWS，再喊一声「小智小智」→ `barge-in wake` 立刻停播、`abort` 旧轮次、重新开麦听（10s 无人声超时回待命）。
 - **语气词过滤**：只有语气词/噪音的 stt（嗯/哦/啊/嗯嗯…长度≤3）直接丢弃 `abort("noise")` 回待命，不触发 LLM 闲聊。
 - **界面**（`MainActivity`，手机 App 风格）：沉浸全屏 + 按状态变色的呼吸球（待命蓝/唤醒青/听绿/思考黄/说话紫）+ 你/小智对话气泡 + 能力标签 + 底部输入栏；点球=模拟唤醒；顶部「连续对话 开/关」按钮。
@@ -135,7 +144,8 @@ lite/
 - 调试入口（`am start-foreground-service -n com.cc10.xiaozhi/.LiteService …`）：
   `--es xz_text "…"` 打字直达云端、`--ez xz_wake_now true` 模拟唤醒、`--ez xz_status true` 状态行（含 `cont=on/off session=Ns`）、
   `--es xz_audio_file <16k s16le pcm>` 文件当麦克风上行（要求待命态）、`--es xz_kws_file <wav>` 离线测唤醒、`--es xz_play_wav <wav>` 从喇叭放（测放歌中唤醒/续听轮说话）、
-  `--es xz_music_token <token>` 写音乐服务器设备 token、`--es xz_music_playlist <歌单/歌手>` 直接测歌单播放。
+  `--es xz_music_token <token>` 写音乐服务器设备 token、`--es xz_music_playlist <歌单/歌手>` 直接测歌单播放、
+  `--ez xz_reboot true` 直接测重启设备。
 - 构建环境（本机 `E:/cc10-build`）：JDK17、`bt/android-10`（d8/aapt2/zipalign/apksigner）、平台 android-8.1.0、sherpa-onnx jar+so、zig 0.13.0 交叉编 `libxzopus.so`。
 - 实测（CC10 `192.168.2.230:5555`，包 29.7MB，12-17）：
   - 连续对话：`xz_audio_file q_open.pcm`（打开设置）→ 本地 `open(设置)` → `quick done 1666ms` → `follow-up in 400ms (session left 88s)` → `listen start follow-up` → 10s 无人 → `listen timeout follow=true | 续听沉默` → 回 KWS（`session=0`）。
@@ -149,7 +159,12 @@ lite/
     打字「我想听王菲的歌单」→ 云端调 `music_playlist {"name":"王菲"}` → `[1/6] 王菲 - 嘿`；
     `xz_audio_file q_next.pcm`（待命态直接注入）→ `xz quick: 下一首。 -> music(next)` → `[2/59] Beyond - 海阔天空`（`url prefetched, instant start`）→ `quick done 1435ms`；
     云端 `music_control pause` → `music=paused [2/59 Beyond]` → 注入 `q_resume.pcm` → `music(resume)` → `music=playing: Beyond - 海阔天空 [2/59 Beyond]`。
-  - 开机自启：`dumpsys package com.cc10.xiaozhi` 已列出 `BOOT_COMPLETED` + `QUICKBOOT_POWERON`、`RECEIVE_BOOT_COMPLETED: granted=true`（BootReceiver 已编译进包，待真机重启复验）。
+  - 开机自启 / 重启（12-17 20:41–20:51 真机复验）：
+    - 语音重启：唤醒 + 喇叭 `q_reboot.wav`（重启天猫精灵）→ `xz stt: 重启天猫精灵。` → `xz quick: 重启天猫精灵。 -> power(reboot)` →
+      `quick done in 3363ms spoken=true` → `su` 重启，设备掉线 ~35s 后自动回网（无线 adb 5555 在）；
+    - ROM 拦截：重启后 `BOOT_COMPLETED` 投递到 `com.cc10.xiaozhi/.BootReceiver` 被系统丢弃（`process is not permitted` / `am_broadcast_discard_app`），
+      BootReceiver 未执行 → 加 `service.d/cc10_xiaozhi.sh` 后再次重启，**无需手工操作**：`am_proc_start ... com.cc10.xiaozhi/.LiteService`（20:49:01）、服务就绪待命；
+    - 云端工具：`xz_text '重启天猫精灵'` → `tool> device_reboot {} (37ms) -> 好的，大约三秒后重启天猫精灵设备…` → 回复「好喔，天猫精灵马上重启啦」→ 重启后脚本又自动拉起，`lite status: state=standby … cont=on session=0 music=idle`。
 
 ## 目录
 

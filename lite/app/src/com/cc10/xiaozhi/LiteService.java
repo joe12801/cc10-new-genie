@@ -172,6 +172,14 @@ public class LiteService extends Service {
         if (i.hasExtra("xz_music_token")) {
             setMusicToken(i.getStringExtra("xz_music_token"));
         }
+        if (i.hasExtra("xz_reboot")) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    boolean ok = rebootDevice();
+                    Log.i(TAG, "lite debug reboot ok=" + ok);
+                }
+            }, "xz-debug-reboot").start();
+        }
         if (i.hasExtra("xz_music_playlist")) {
             final String n = i.getStringExtra("xz_music_playlist");
             new Thread(new Runnable() {
@@ -277,7 +285,7 @@ public class LiteService extends Service {
     static final String[] QUICK_FIXED = {
             "已暂停播放。", "继续播放。", "已停止播放。",
             "已静音。", "已取消静音。", "音量已调大。", "音量已调小。", "音量已调好。",
-            "已回到桌面。", "好的。"
+            "已回到桌面。", "好的。", "好的，正在重启天猫精灵。"
     };
 
     final Object quickTtsLock = new Object();
@@ -674,6 +682,40 @@ public class LiteService extends Service {
             Log.w(TAG, "lite home fail: " + e);
             return "回桌面失败：" + e.getMessage();
         }
+    }
+
+    // ------------------------------------------------------------ 设备重启（天猫精灵盒子本身）
+
+    /** su 重启设备：发出成功返回 true（设备马上断线重启，进程随之结束）。 */
+    boolean rebootDevice() {
+        final int[] code = {-999};
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "/system/bin/reboot"});
+                    code[0] = p.waitFor();
+                } catch (Throwable e) {
+                    Log.w(TAG, "lite reboot err: " + e);
+                }
+            }
+        }, "xz-reboot");
+        t.setDaemon(true);
+        t.start();
+        try { t.join(6000); } catch (InterruptedException ignored) {}
+        Log.i(TAG, "lite reboot: exit=" + code[0] + (t.isAlive() ? " (timeout)" : ""));
+        return code[0] == 0;
+    }
+
+    /** 云端 device_reboot 工具：先回一句，几秒后再重启，让 TTS 确认语有机会播完。 */
+    String rebootSoon() {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try { Thread.sleep(3500); } catch (InterruptedException ignored) {}
+                boolean ok = rebootDevice();
+                Log.i(TAG, "lite reboot soon: ok=" + ok);
+            }
+        }, "xz-reboot-soon").start();
+        return "好的，大约三秒后重启天猫精灵设备，重启期间会断网一小会儿。";
     }
 
     // ------------------------------------------------------------ 工具实现：音量 / 时间

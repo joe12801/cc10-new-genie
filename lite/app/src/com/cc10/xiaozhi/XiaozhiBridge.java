@@ -795,6 +795,7 @@ final class XiaozhiBridge {
             @Override public void run() {
                 boolean spoken = false;
                 boolean cloudFallback = false;
+                boolean rebootAfter = false;
                 try {
                     String say = null;
                     if (q.kind == LiteQuick.K_MUSIC) {
@@ -840,6 +841,10 @@ final class XiaozhiBridge {
                     } else if (q.kind == LiteQuick.K_HOME) {
                         svc.goHome();
                         say = "已回到桌面。";
+                    } else if (q.kind == LiteQuick.K_POWER) {
+                        // 重启天猫精灵（CC10 盒子本身）：先本地念确认语，念完再 su -c reboot
+                        say = "好的，正在重启天猫精灵。";
+                        rebootAfter = true;
                     } else if (q.kind == LiteQuick.K_CLOCK) {
                         say = LiteQuick.clockText(q.clockKind, System.currentTimeMillis());
                         cloudFallback = true;   // 本地 TTS 念不出来时退回云端（time_now）
@@ -857,6 +862,17 @@ final class XiaozhiBridge {
                 logTurn("本地 " + q);
                 Log.i(TAG, "xz quick done in " + (SystemClock.elapsedRealtime() - t0)
                         + "ms spoken=" + spoken + (cloudFallback && !spoken ? " -> fallback cloud" : ""));
+                if (rebootAfter) {
+                    // 重启天猫精灵：等确认语尾音放完再 reboot；成功则进程随重启结束，失败回待命
+                    try { Thread.sleep(spoken ? 800 : 100); } catch (InterruptedException ignored) {}
+                    boolean ok = svc.rebootDevice();
+                    Log.i(TAG, "xz quick reboot: ok=" + ok);
+                    if (ok) return;
+                    quickUntil = 0L;
+                    state = S_READY;
+                    startKws();
+                    return;
+                }
                 if (cloudFallback && !spoken) {
                     // 本地没办成 / 没念出来：退回云端处理这句话（此时已 abort 上一轮，用文字直发）
                     quickUntil = 0L;

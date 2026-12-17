@@ -4,7 +4,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * 精简版小智的 MCP 工具集（8 个）：
+ * 精简版小智的 MCP 工具集（9 个）：
  *   music_play     点一首歌并播放
  *   music_playlist 播放音乐服务器上的歌单（歌手歌单 / 我喜欢 / 最近播放）
  *   music_control  暂停 / 继续 / 停止 / 下一首 / 上一首
@@ -13,6 +13,7 @@ import org.json.JSONObject;
  *   volume         音量
  *   time_now       当前时间
  *   home           回到桌面
+ *   device_reboot  重启天猫精灵设备本身
  *
  * 工具都返回一句给云端 LLM 看的中文结果，云端会把结果念给用户听。
  */
@@ -90,6 +91,11 @@ final class LiteTools {
 
             // 7. home
             arr.put(tool("home", "回到桌面、退出当前打开的应用。", schema(null, null)));
+
+            // 8. device_reboot
+            arr.put(tool("device_reboot",
+                    "重启天猫精灵设备本身（重启小智盒子/机器）。只在用户明确要求「重启天猫精灵 / 重启设备 / 重启小智 / 重启盒子」时调用。",
+                    schema(null, null)));
         } catch (Exception e) {
             android.util.Log.w(TAG, "lite tools build failed: " + e);
         }
@@ -134,6 +140,9 @@ final class LiteTools {
             }
             if ("home".equals(name)) {
                 return svc.goHome();
+            }
+            if ("device_reboot".equals(name)) {
+                return svc.rebootSoon();
             }
             return "没有这个工具：" + name;
         } catch (Throwable e) {

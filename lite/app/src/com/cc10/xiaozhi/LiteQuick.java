@@ -19,6 +19,7 @@ final class LiteQuick {
     static final int K_VOLUME = 3;
     static final int K_MUSIC = 4;
     static final int K_HOME = 5;
+    static final int K_POWER = 6;
 
     static final int CLOCK_TIME = 1;
     static final int CLOCK_DATE = 2;
@@ -38,6 +39,7 @@ final class LiteQuick {
                 case K_VOLUME: return "volume(" + action + (value >= 0 ? "," + value : "") + ")";
                 case K_MUSIC: return "music(" + action + ")";
                 case K_HOME: return "home";
+                case K_POWER: return "power(" + action + ")";
                 default: return "?";
             }
         }
@@ -161,6 +163,11 @@ final class LiteQuick {
             "回首页", "回到首页", "退出到桌面", "回电视主页", "回到电视主页"
     };
 
+    private static final String[] POWER_REBOOT = {
+            "重启", "重新启动", "重启设备", "重启天猫精灵", "重启小智", "重启盒子",
+            "重启一下天猫精灵", "重启一下设备", "重新启动天猫精灵", "重启机器", "重启一下小智"
+    };
+
     /** 认出是本地即时命令就返回它；不是（或者拿不准）返回 null，交给云端。 */
     static Cmd parse(String raw) {
         String s = clean(raw);
@@ -196,6 +203,9 @@ final class LiteQuick {
 
         // 3) 回桌面
         if (inSet(t, HOME)) { c = new Cmd(); c.kind = K_HOME; return c; }
+
+        // 3b) 重启设备本身
+        if (inSet(t, POWER_REBOOT)) { c = new Cmd(); c.kind = K_POWER; c.action = "reboot"; return c; }
 
         // 4) 时间 / 日期 / 星期
         String q = t.replaceFirst("^(?:请问|麻烦|帮我|问一下|告诉我)+", "");
