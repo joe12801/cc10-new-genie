@@ -1,0 +1,561 @@
+package com.cc10.xiaozhi;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.media.AudioManager;
+import android.media.SoundPool;
+import android.os.Build;
+import android.os.IBinder;
+import android.util.Log;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.LinkedHashMap;
+import java.util.List;
+
+/**
+ * 小智精简版后台服务：只做三件事
+ *  1) 跑 XiaozhiBridge（本地唤醒 + 小智云对话）；
+ *  2) 给 MCP 工具提供设备能力：点歌播放 / 打开应用 / 音量 / 时间 / 回桌面；
+ *  3) 处理 adb 调试入口（xz_text / xz_wake_now / xz_status / xz_audio_file / xz_kws_file）。
+ *
+ * 相比旧版 AssistantService（5388 行，管电视直播/电影/短剧/网盘/听书/精灵静音循环/桌面守卫），
+ * 这里全都不碰：原厂精灵照常活着，我们在它旁边用「小智小智」独立工作。
+ */
+public class LiteService extends Service {
+
+    static final String TAG = "CC10Assistant";
+    static final String PREFS = "xz";
+    static final String CHANNEL = "xz_lite";
+    static final int NOTIF_ID = 1;
+
+    static volatile LiteService instance;
+
+    SharedPreferences sp;
+    AudioManager am;
+    LiteMusic music;
+    LiteTools tools;
+    volatile XiaozhiBridge xz;
+
+    SoundPool wakePool;
+    int wakeSoundId;
+    volatile boolean wakeReady;
+
+    public static LiteService get() { return instance; }
+
+    /** 配置（SharedPreferences "xz"；adb 可直接改 shared_prefs/xz.xml 或 setprop 都不用） */
+    String cfg(String k, String def) {
+        try {
+            String v = sp.getString(k, null);
+            return v == null ? def : v;
+        } catch (Exception e) {
+            return def;
+        }
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        instance = this;
+        sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+        am = (AudioManager) getSystemService(AUDIO_SERVICE);
+        startForeground(NOTIF_ID, buildNotification());
+        ensureWakeSound();
+        music = new LiteMusic(am, cfg("music_url", "http://192.168.2.221:2233"), cfg("music_token", ""));
+        tools = new LiteTools(this);
+        try {
+            Log.i(TAG, "lite alarm vol=" + am.getStreamVolume(AudioManager.STREAM_ALARM)
+                    + "/" + am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+                    + " music_stream=" + am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    + "/" + am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+        } catch (Exception ignored) {}
+        try {
+            Log.i(TAG, "lite apps: " + appListText());
+        } catch (Exception ignored) {}
+        try {
+            xz = new XiaozhiBridge(this);
+            xz.start();
+        } catch (Throwable e) {
+            Log.e(TAG, "xz init failed", e);
+        }
+        Log.i(TAG, "lite service started");
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null) {
+            try {
+                handleDebug(intent);
+            } catch (Throwable e) {
+                Log.w(TAG, "lite debug intent err", e);
+            }
+        }
+        // 服务被系统杀掉后自动拉起
+        return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        Log.i(TAG, "lite service destroy");
+        try { if (xz != null) xz.shutdown(); } catch (Throwable ignored) {}
+        try { if (music != null) music.release(); } catch (Throwable ignored) {}
+        try { if (wakePool != null) wakePool.release(); } catch (Throwable ignored) {}
+        if (instance == this) instance = null;
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) { return null; }
+
+    // ------------------------------------------------------------ 调试入口
+    //
+    // am start-foreground-service -n com.cc10.xiaozhi/.LiteService --es xz_text "今天星期几"
+    //                            --ez xz_wake_now true  /  --ez xz_status true
+    //                            --es xz_audio_file /sdcard/a.pcm  /  --es xz_kws_file /sdcard/a.wav
+
+    private void handleDebug(Intent i) {
+        if (i.hasExtra("xz_text")) {
+            final String t = i.getStringExtra("xz_text");
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    boolean ok = xz != null && xz.sendText(t);
+                    Log.i(TAG, "lite debug xz_text ok=" + ok + " text=" + t);
+                }
+            }, "xz-debug-text").start();
+        }
+        if (i.hasExtra("xz_wake_now")) {
+            if (xz != null) xz.debugWake();
+        }
+        if (i.hasExtra("xz_status")) {
+            Log.i(TAG, "lite status: " + (xz == null ? "xz=null" : xz.status())
+                    + " music=" + (music == null ? "null" : music.stateText()));
+        }
+        if (i.hasExtra("xz_audio_file")) {
+            final String p = i.getStringExtra("xz_audio_file");
+            if (xz != null) xz.debugSendAudioFile(p);
+        }
+        if (i.hasExtra("xz_play_wav")) {
+            final String p = i.getStringExtra("xz_play_wav");
+            new Thread(new Runnable() {
+                @Override public void run() { playWavDebug(p); }
+            }, "xz-debug-wav").start();
+        }
+        if (i.hasExtra("xz_kws_file")) {
+            final String p = i.getStringExtra("xz_kws_file");
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    String r = Kws.detectFile(LiteService.this, p, cfg("xz_wake", WakeWords.DEFAULT));
+                    Log.i(TAG, "lite kws file: " + r);
+                }
+            }, "xz-debug-kws").start();
+        }
+    }
+
+    /** 调试：用喇叭（STREAM_ALARM）放一段 16k 单声道 16bit wav，用来验证放歌时 KWS 还能不能听到唤醒词。 */
+    private void playWavDebug(String path) {
+        try {
+            File f = new File(path);
+            byte[] all = new byte[(int) f.length()];
+            java.io.FileInputStream in = new java.io.FileInputStream(f);
+            int got = 0;
+            while (got < all.length) {
+                int n = in.read(all, got, all.length - got);
+                if (n <= 0) break;
+                got += n;
+            }
+            in.close();
+            int off = 44;
+            if (got <= off) {
+                Log.w(TAG, "lite debug wav too short: " + path);
+                return;
+            }
+            android.media.AudioTrack tr = new android.media.AudioTrack(
+                    AudioManager.STREAM_ALARM, 16000,
+                    android.media.AudioFormat.CHANNEL_OUT_MONO,
+                    android.media.AudioFormat.ENCODING_PCM_16BIT, 8192,
+                    android.media.AudioTrack.MODE_STREAM);
+            tr.play();
+            tr.write(all, off, got - off);
+            Thread.sleep(600);
+            tr.stop();
+            tr.release();
+            Log.i(TAG, "lite debug wav played: " + path + " bytes=" + (got - off));
+        } catch (Throwable t) {
+            Log.w(TAG, "lite debug wav err: " + t);
+        }
+    }
+
+    // ------------------------------------------------------------ 通知 / 唤醒音
+
+    private Notification buildNotification() {
+        String text = "正在待命：喊「" + cfg("xz_wake", WakeWords.DEFAULT) + "」";
+        Notification.Builder b;
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            NotificationChannel ch = new NotificationChannel(CHANNEL, "小智语音", NotificationManager.IMPORTANCE_LOW);
+            nm.createNotificationChannel(ch);
+            b = new Notification.Builder(this, CHANNEL);
+        } else {
+            b = new Notification.Builder(this);
+        }
+        b.setContentTitle("小智精简版")
+                .setContentText(text)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setOngoing(true);
+        if (Build.VERSION.SDK_INT >= 26) {
+            return b.setChannelId(CHANNEL).build();
+        }
+        return b.getNotification();
+    }
+
+    private void ensureWakeSound() {
+        try {
+            File f = new File(getFilesDir(), "wake.wav");
+            if (!f.isFile() || f.length() == 0) {
+                InputStream in = getAssets().open("wake.wav");
+                FileOutputStream out = new FileOutputStream(f);
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                out.flush();
+                out.close();
+                in.close();
+            }
+            wakePool = new SoundPool(2, AudioManager.STREAM_ALARM, 0);
+            wakePool.setOnLoadCompleteListener(new SoundPool.OnLoadCompleteListener() {
+                @Override public void onLoadComplete(SoundPool sp, int sampleId, int status) {
+                    wakeReady = (status == 0);
+                }
+            });
+            wakeSoundId = wakePool.load(f.getAbsolutePath(), 1);
+        } catch (Throwable e) {
+            Log.w(TAG, "lite wake sound load fail: " + e);
+        }
+    }
+
+    void playWake() {
+        if (wakeReady) {
+            try { wakePool.play(wakeSoundId, 1.0f, 1.0f, 1, 0, 1.0f); } catch (Exception ignored) {}
+        }
+    }
+
+    // ------------------------------------------------------------ 工具实现：音乐
+
+    String musicPlay(String song, String singer) {
+        if (music == null) return "音乐播放器没准备好。";
+        LiteMusic.Track t = music.lookup(song, singer);
+        if (t == null) {
+            return "没找到《" + song + "》这首歌" + (singer.length() > 0 ? "（" + singer + "）" : "")
+                    + "，可以换个歌名或加上歌手名再试试。";
+        }
+        music.play(t);
+        String d = music.describe();
+        return "正在播放：" + (d.length() > 0 ? d : song);
+    }
+
+    String musicControl(String action) {
+        if (music == null) return "音乐播放器没准备好。";
+        if ("pause".equals(action)) {
+            if (music.pause()) return "已暂停播放。";
+            if (music.isPaused()) return "音乐已经是暂停状态。";
+            return "现在没有在播放音乐。";
+        }
+        if ("resume".equals(action)) {
+            if (music.resume()) return "继续播放：" + music.describe();
+            if (music.isPlaying()) return "音乐正在播放中。";
+            return "现在没有可以继续播放的音乐。";
+        }
+        if ("stop".equals(action)) {
+            if (music.isActive()) {
+                music.stop();
+                return "已停止播放。";
+            }
+            return "现在没有在播放音乐。";
+        }
+        return "不支持的操作：" + action + "，只支持 pause / resume / stop。";
+    }
+
+    // ------------------------------------------------------------ 工具实现：应用
+
+    static final String[] APP_ALIAS = {
+            "百度网盘=com.baidu.netdisk.tv", "网盘=com.baidu.netdisk.tv", "百度云=com.baidu.netdisk.tv",
+            "红果=com.hongguotv.nativeapp", "红果短剧=com.hongguotv.nativeapp", "短剧=com.hongguotv.nativeapp",
+            "当贝市场=com.dangbeimarket", "应用商店=com.dangbeimarket", "软件商店=com.dangbeimarket",
+            "当贝=com.dangbei1.tvlauncher/com.dangbei.launcher.ui.main.MainActivity",
+            "当贝桌面=com.dangbei1.tvlauncher/com.dangbei.launcher.ui.main.MainActivity",
+            "nplayer=com.newin.nplayer.pro", "n播放器=com.newin.nplayer.pro", "播放器=com.newin.nplayer.pro",
+            "夸克=com.quark.yun.tv", "夸克网盘=com.quark.yun.tv",
+            "openlist=com.tvmedia.openlist", "alist=com.tvmedia.openlist",
+            "优酷=com.youku.iot", "优酷视频=com.youku.iot", "酷喵=com.youku.iot",
+            "听书=com.wang.ssts", "随身听书=com.wang.ssts", "ssts=com.wang.ssts",
+            "有声书=com.wang.ssts", "听书软件=com.wang.ssts",
+            "浏览器=com.mmbox.xbrowser", "xbrowser=com.mmbox.xbrowser",
+            "腾讯视频=com.ktcp.aiagent", "云视听=com.ktcp.aiagent", "极光=com.ktcp.aiagent",
+            "咪咕=cn.cmvideo.car.play", "咪咕视频=cn.cmvideo.car.play",
+            "diyp=com.player.diyp2020", "影音=com.player.diyp2020",
+            "设置=com.android.settings", "系统设置=com.android.settings",
+            "桌面=com.dangbei1.tvlauncher/com.dangbei.launcher.ui.main.MainActivity",
+    };
+
+    static final class AppTarget {
+        String pkg = "";
+        String activity = "";
+        String label = "";
+    }
+
+    static String norm(String s) {
+        if (s == null) return "";
+        return s.toLowerCase().replaceAll("[\\s·\\-_.，。！？!?,]", "");
+    }
+
+    static boolean isBuiltin(String pkg) {
+        return pkg.startsWith("com.alibaba") || pkg.startsWith("com.aliyun")
+                || pkg.startsWith("com.ailabs") || pkg.startsWith("com.aligenie");
+    }
+
+    List<AppTarget> launchableApps() {
+        LinkedHashMap<String, AppTarget> map = new LinkedHashMap<String, AppTarget>();
+        PackageManager pm = getPackageManager();
+        String[] cats = {Intent.CATEGORY_LAUNCHER, Intent.CATEGORY_LEANBACK_LAUNCHER};
+        for (String cat : cats) {
+            try {
+                Intent q = new Intent(Intent.ACTION_MAIN).addCategory(cat);
+                for (ResolveInfo ri : pm.queryIntentActivities(q, 0)) {
+                    String pkg = ri.activityInfo.packageName;
+                    if (pkg.equals(getPackageName()) || isBuiltin(pkg) || map.containsKey(pkg)) continue;
+                    CharSequence l = null;
+                    try { l = ri.loadLabel(pm); } catch (Exception ignored) {}
+                    String label = l == null ? "" : l.toString().trim();
+                    if (label.length() == 0) label = pkg;
+                    AppTarget t = new AppTarget();
+                    t.pkg = pkg;
+                    t.activity = ri.activityInfo.name;
+                    t.label = label;
+                    map.put(pkg, t);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "lite query apps fail: " + e);
+            }
+        }
+        return new ArrayList<AppTarget>(map.values());
+    }
+
+    String cleanAppName(String name) {
+        String n = name == null ? "" : name.trim();
+        n = n.replaceAll("(软件|应用|app|APP|这个|那个|客户端)$", "").trim();
+        return n;
+    }
+
+    AppTarget resolveApp(String rawName) {
+        String n = norm(cleanAppName(rawName));
+        if (n.length() == 0) return null;
+        // 1) 别名表
+        String bestAlias = null;
+        String bestAliasName = null;
+        int bestLen = 0;
+        for (String e : APP_ALIAS) {
+            int eq = e.indexOf('=');
+            if (eq <= 0) continue;
+            String a = norm(e.substring(0, eq));
+            if (a.length() == 0 || a.length() <= bestLen) continue;
+            if (n.equals(a) || n.startsWith(a) || a.startsWith(n)) {
+                bestAlias = e.substring(eq + 1);
+                bestAliasName = e.substring(0, eq);
+                bestLen = a.length();
+            }
+        }
+        if (bestAlias != null) {
+            AppTarget t = new AppTarget();
+            int sl = bestAlias.indexOf('/');
+            if (sl > 0) {
+                t.pkg = bestAlias.substring(0, sl);
+                t.activity = bestAlias.substring(sl + 1);
+            } else {
+                t.pkg = bestAlias;
+            }
+            // 播报名用别名表里的中文叫法（「红果短剧」比应用自称的 hongguoTV 适合念出来）；
+            // activity 没写全（只写了包名）时从已装应用里补。
+            t.label = bestAliasName;
+            for (AppTarget x : launchableApps()) {
+                if (x.pkg.equals(t.pkg)) {
+                    if (t.activity.length() == 0) t.activity = x.activity;
+                    break;
+                }
+            }
+            return t;
+        }
+        // 2) 按已装应用显示名模糊匹配
+        AppTarget best = null;
+        int bestScore = -1;
+        for (AppTarget t : launchableApps()) {
+            String lab = norm(t.label);
+            if (lab.length() < 2) continue;
+            boolean m = lab.equals(n) || lab.startsWith(n) || n.startsWith(lab) || lab.contains(n);
+            if (!m) continue;
+            int score = lab.equals(n) ? 1000 + lab.length() : 500 - Math.abs(lab.length() - n.length());
+            if (score > bestScore) {
+                best = t;
+                bestScore = score;
+            }
+        }
+        return best;
+    }
+
+    String openAppByName(String name) {
+        AppTarget t = resolveApp(name);
+        if (t == null || t.pkg.length() == 0) {
+            return "没找到应用「" + name + "」。设备上已安装的应用有：" + appListText();
+        }
+        Exception last = null;
+        try {
+            Intent i;
+            if (t.activity.length() > 0) {
+                i = new Intent();
+                i.setClassName(t.pkg, t.activity);
+            } else {
+                i = getPackageManager().getLaunchIntentForPackage(t.pkg);
+                if (i == null) {
+                    i = new Intent();
+                    i.setClassName(t.pkg, t.pkg + ".MainActivity");
+                }
+            }
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            Log.i(TAG, "lite app open: " + name + " -> " + t.pkg + "/" + t.activity + " (" + t.label + ")");
+            return "已打开「" + t.label + "」。";
+        } catch (Exception e) {
+            last = e;
+            // 兜底：用默认启动意图再来一次
+            try {
+                Intent i2 = getPackageManager().getLaunchIntentForPackage(t.pkg);
+                if (i2 != null) {
+                    i2.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i2);
+                    Log.i(TAG, "lite app open(retry): " + name + " -> " + t.pkg + " (" + t.label + ")");
+                    return "已打开「" + t.label + "」。";
+                }
+            } catch (Exception e2) {
+                last = e2;
+            }
+        }
+        Log.w(TAG, "lite app open fail: " + t.pkg + " " + last);
+        return "打开「" + t.label + "」失败：" + (last == null ? "未知错误" : last.getMessage());
+    }
+
+    String appListText() {
+        StringBuilder sb = new StringBuilder();
+        int n = 0;
+        for (AppTarget t : launchableApps()) {
+            if (t.label.startsWith("com.")) continue;
+            if (sb.length() > 0) sb.append("、");
+            sb.append(t.label);
+            if (++n >= 25) break;
+        }
+        return sb.length() == 0 ? "（没有可启动的应用）" : sb.toString();
+    }
+
+    String goHome() {
+        try {
+            Intent i = new Intent(Intent.ACTION_MAIN);
+            i.setClassName("com.dangbei1.tvlauncher", "com.dangbei.launcher.ui.main.MainActivity");
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            return "已回到桌面。";
+        } catch (Exception e) {
+            Log.w(TAG, "lite home dangbei fail: " + e);
+        }
+        try {
+            Intent h = new Intent(Intent.ACTION_MAIN);
+            h.addCategory(Intent.CATEGORY_HOME);
+            h.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(h);
+            return "已回到桌面。";
+        } catch (Exception e) {
+            Log.w(TAG, "lite home fail: " + e);
+            return "回桌面失败：" + e.getMessage();
+        }
+    }
+
+    // ------------------------------------------------------------ 工具实现：音量 / 时间
+
+    String volumeAction(String action, int value) {
+        final int stream = AudioManager.STREAM_ALARM;
+        int max = Math.max(1, am.getStreamMaxVolume(stream));
+        int cur = am.getStreamVolume(stream);
+        boolean muted = false;
+        try { muted = am.isStreamMute(stream); } catch (Exception ignored) {}
+        try {
+            if ("up".equals(action)) {
+                int step = Math.max(1, max / 10);
+                cur = Math.min(max, cur + step);
+                am.setStreamVolume(stream, cur, 0);
+                saveAlarmVol(cur);
+            } else if ("down".equals(action)) {
+                int step = Math.max(1, max / 10);
+                cur = Math.max(0, cur - step);
+                am.setStreamVolume(stream, cur, 0);
+                saveAlarmVol(cur);
+            } else if ("set".equals(action)) {
+                if (value < 0) return "要把音量调到多少？请给一个 0 到 100 的数字。";
+                if (value > 100) value = 100;
+                cur = Math.max(0, Math.min(max, Math.round(value * max / 100f)));
+                am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0);
+                am.setStreamVolume(stream, cur, 0);
+                saveAlarmVol(cur);
+                muted = false;
+            } else if ("mute".equals(action)) {
+                am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0);
+                return "已静音。";
+            } else if ("unmute".equals(action)) {
+                am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, 0);
+                return "已取消静音，当前音量约 " + Math.round(cur * 100f / max) + "%。";
+            } else if ("get".equals(action)) {
+                // 只查询
+            } else {
+                return "不支持的音量操作：" + action + "，支持 up / down / set / mute / unmute / get。";
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "lite volume fail: " + e);
+            return "调音量失败：" + e.getMessage();
+        }
+        if (muted) return "当前处于静音状态，音量约 " + Math.round(cur * 100f / max) + "%。需要取消静音请说取消静音。";
+        return "当前音量 " + Math.round(cur * 100f / max) + "%（" + cur + "/" + max + "）。";
+    }
+
+    private void saveAlarmVol(int v) {
+        try { sp.edit().putString("alarm_volume", String.valueOf(v)).apply(); } catch (Exception ignored) {}
+    }
+
+    String timeNowText() {
+        Calendar c = Calendar.getInstance();
+        String[] wd = {"日", "一", "二", "三", "四", "五", "六"};
+        int h = c.get(Calendar.HOUR_OF_DAY);
+        int mi = c.get(Calendar.MINUTE);
+        return "现在是" + c.get(Calendar.YEAR) + "年" + (c.get(Calendar.MONTH) + 1) + "月"
+                + c.get(Calendar.DAY_OF_MONTH) + "日，星期" + wd[c.get(Calendar.DAY_OF_WEEK) - 1]
+                + "，" + h + "点" + (mi < 10 ? "0" + mi : String.valueOf(mi)) + "分。";
+    }
+
+    // ------------------------------------------------------------ 给界面/调试用
+
+    String statusLine() {
+        XiaozhiBridge b = xz;
+        StringBuilder sb = new StringBuilder();
+        sb.append("语音：").append(b == null ? "未启动" : XiaozhiBridge.stateName(b.state)
+                + (b.enabled ? "" : "（已禁用）"));
+        if (b != null && b.wakeWord != null) sb.append("  唤醒词：").append(b.wakeWord);
+        sb.append("\n音乐：").append(music == null ? "无" : music.stateText());
+        if (b != null && b.lastStt != null && b.lastStt.length() > 0) sb.append("\n上次听到：").append(b.lastStt);
+        if (b != null && b.lastReply != null && b.lastReply.length() > 0) sb.append("\n上次回答：").append(b.lastReply);
+        return sb.toString();
+    }
+}

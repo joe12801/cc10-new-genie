@@ -64,6 +64,42 @@ App 内 `startMuteLoop()` 每 **120ms** 重置 genie 组为 0（genie 每次播�
 所以 `handleMovie()` 会设 `musicUnlockUntil`（4 小时），静音循环在这段时间内把整组流恢复到
 `max(alarm_volume, 50)`，官方音量也一起放开。说「停止」或「再见」会立刻清零并重新压回去。
 
+## 精简版 `lite/`（包名 `com.cc10.xiaozhi`，独立的小智 App）
+
+上面那套是「原厂天猫精灵当唤醒/ASR + 大模型」的完整版。**精简版**是另起炉灶的独立 App：
+本地 sherpa-onnx KWS 唤醒「小智小智」→ 小智云协议（OTA→WSS→Opus 双向）→ 直接对接小智云端，
+**不需要原厂 genie、不需要大模型服务器**，只保留最常用的动作（点歌/切歌、开应用、音量、报时、回桌面）。
+不装 `com.cc10.assistant` 也能单独跑，对 1GB 内存的 CC10 更轻（APK ~29.7MB，Opus 同样走原生 `libopus.so`）。
+
+```
+lite/
+  app/src/com/cc10/xiaozhi/
+    LiteService.java      前台服务：生命周期、应用解析/打开、音量(STREAM_ALARM)、调试入口、状态行
+    XiaozhiBridge.java    状态机：唤醒→暂停音乐→听音→上行→等回复→TTS→回 KWS（MCP 工具调用）
+    LiteTools.java        7 个 MCP 工具：music_play / music_control / app_open / app_list / volume / time_now / home
+    LiteMusic.java        Meow Music (/stream_pcm) 点歌，MediaPlayer STREAM_ALARM，支持 pause/resume/stop
+    MainActivity.java     深色状态页 + 打字发送
+    OpusCodec/WsClient/XiaozhiClient/OtaClient/XzRecorder/XzPlayer/Kws/KwsModel/WakeWords  复用完整版底层（只改 package）
+  app/jni/xzopus.c        JNI 包装（符号改为 Java_com_cc10_xiaozhi_OpusCodec_*）
+  app/build.sh            打包脚本（javac→d8→aapt2→zip→zipalign→apksigner，产物 build/lite.apk）
+  scripts/deploy.sh       同步源码→构建→push→安装(-g)→force-stop→启动 LiteService
+  app/wake.wav            唤醒提示音（哔）
+```
+
+要点：
+- **音乐走 `STREAM_ALARM`**：原厂精灵（若还在跑）会把 `STREAM_MUSIC/TTS` 压到 0，只有闹钟流（40~50）能出声。
+- **放歌时唤醒防回环**：唤醒若音乐在播 → 先 `pause()`（prepare 中也算）；10s/30s 无人声超时自动 `resume()`；
+  真识别到话则保持暂停；TTS 后若音乐仍在播（`musicBusy`）**不做 follow-up 续听**，直接回 KWS 待命，
+  否则麦克风全是歌声 → 云端反复识别「嗯。」死循环。
+- 应用解析：`LiteService.APP_ALIAS` 别名表 + `CATEGORY_LAUNCHER/LEANBACK_LAUNCHER` 动态列表模糊匹配，
+  过滤 `com.alibaba*/com.aliyun*/com.ailabs*/com.aligenie*`；别名命中时播报用别名原文（如「红果短剧」）。
+- 调试入口（`am start-foreground-service -n com.cc10.xiaozhi/.LiteService …`）：
+  `--es xz_text "…"` 打字直达云端、`--ez xz_wake_now true` 模拟唤醒、`--ez xz_status true` 状态行、
+  `--es xz_audio_file <16k s16le pcm>` 文件当麦克风上行、`--es xz_kws_file <wav>` 离线测唤醒、`--es xz_play_wav <wav>` 从喇叭放（测放歌中唤醒）。
+- 构建环境（本机 `E:/cc10-build`）：JDK17、`bt/android-10`（d8/aapt2/zipalign/apksigner）、平台 android-8.1.0、sherpa-onnx jar+so、zig 0.13.0 交叉编 `libxzopus.so`。
+- 实测（CC10 USB `YDVGFMI7Q44PTK9P`，包 29.68MB）：打字/语音「现在几点了」「我想听周杰伦的晴天」「来一首稻香」「暂停/继续/停止播放」
+  「打开设置/红果短剧/回到桌面」「音量调到30/声音大一点/静音/取消静音」全部命中；放歌中喇叭播「小智小智」→ `kws hit → wake: music paused ok=true → listen start → 10s timeout → music resumed → standby, music=playing`。
+
 ## 目录
 
 ```
