@@ -18,7 +18,9 @@ final class XzRecorder {
                 OpusCodec.INPUT_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (min <= 0) return false;
         int buffer = Math.max(min, OpusCodec.FRAME_SAMPLES * 2 * 4);
-        int[] sources = {MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC};
+        // 先用 MIC：KWS 用 MIC 源识别语音正常；VOICE_RECOGNITION 会和原厂精灵常驻的
+        // 4 通道 VOICE_RECOGNITION 录音共用处理路径，上行音频被处理坏，云端识别全是「嗯不。」。
+        int[] sources = {MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.VOICE_RECOGNITION};
         for (int src : sources) {
             AudioRecord r = null;
             try {

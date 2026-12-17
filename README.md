@@ -88,6 +88,10 @@ lite/
 
 要点：
 - **音乐走 `STREAM_ALARM`**：原厂精灵（若还在跑）会把 `STREAM_MUSIC/TTS` 压到 0，只有闹钟流（40~50）能出声。
+- **听音录音源用 `MIC`，别用 `VOICE_RECOGNITION`**：原厂精灵（`com.alibaba.ailabs.genie.smartapp:core`）常驻以
+  `VOICE_RECOGNITION` 录 16k/4 通道，小智听音若也用该源，上行音频会被处理坏、云端把说话识别成「嗯不。」「我。」→
+  刚唤醒就回一句并回待命。`XzRecorder` 已改为优先 `MIC`（与 KWS 同源，实测扬声器回放「现在几点了」可正确识别）。
+  另：`am force-stop com.alibaba.ailabs.genie.smartapp` 后系统会立刻把它重新拉起，占麦依旧。
 - **放歌时唤醒防回环**：唤醒若音乐在播 → 先 `pause()`（prepare 中也算）；10s/30s 无人声超时自动 `resume()`；
   真识别到话则保持暂停；TTS 后若音乐仍在播（`musicBusy`）**不做 follow-up 续听**，直接回 KWS 待命，
   否则麦克风全是歌声 → 云端反复识别「嗯。」死循环。
