@@ -34,11 +34,14 @@ import xml.etree.ElementTree as ET
 PKG = "com.baidu.netdisk.tv"
 LAUNCH = PKG + "/com.baidu.netdisk.welcome.agreement.AgreementActivity"
 ADB = os.environ.get("ADB_BIN") or "adb"
-# USB 直连时是设备号，搬到服务器后是 192.168.2.229:5555 这种。留空 = 自动挑
+# USB 直连时是设备号，搬到服务器后是 192.168.2.230:5555 这种。留空 = 自动挑
 # 第一个在线设备（见 _serial()），免得同一套代码在两台机器上改来改去。
 SERIAL = os.environ.get("ADB_SERIAL", "")
 # 设了就开机先 adb connect（无线调试），没连上再重试一次
 REMOTE = os.environ.get("ADB_REMOTE", "")
+# 盒子 IP 是 DHCP 分的，重启后会变（2026-12-17 从 .229 变成 .230），连不上就按候选挨个试
+REMOTE_ALTS = [x.strip() for x in os.environ.get(
+    "ADB_REMOTE_ALTS", "192.168.2.230:5555,192.168.2.229:5555").split(",") if x.strip()]
 
 # pythonw 拉起的服务没有控制台，子进程默认会闪一个黑窗口
 _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -78,9 +81,23 @@ def _serial():
     return found
 
 
+def _connect_box():
+    """按 REMOTE + 候选地址依次 adb connect（盒子换了 IP 也能连上），返回连上的地址。"""
+    seen = set()
+    for addr in ([REMOTE] if REMOTE else []) + REMOTE_ALTS:
+        if not addr or addr in seen:
+            continue
+        seen.add(addr)
+        out = _raw("connect", addr, timeout=10)
+        if "connected" in out and "cannot" not in out and "unable" not in out:
+            _serial_cache[1] = 0.0          # 让 _serial 立刻重新列设备
+            return addr
+    return ""
+
+
 def _adb(*args, timeout=40):
-    if REMOTE and not _serial_cache[0]:
-        _raw("connect", REMOTE, timeout=10)
+    if (REMOTE or REMOTE_ALTS) and not _serial_cache[0]:
+        _connect_box()
     s = _serial()
     cmd = [ADB]
     if s:
@@ -93,9 +110,9 @@ def _adb(*args, timeout=40):
     except subprocess.TimeoutExpired:
         return "ADB_TIMEOUT"
     # 无线调试掉线：重连一次再报错，省得每次都要人肉处理
-    if REMOTE and ("device offline" in out or "no devices" in out or "not found" in out):
+    if (REMOTE or REMOTE_ALTS) and ("device offline" in out or "no devices" in out or "not found" in out):
         _serial_cache[1] = 0.0
-        _raw("connect", REMOTE, timeout=10)
+        _connect_box()
         s = _serial()
         cmd = [ADB] + (["-s", s] if s else []) + list(args)
         try:
