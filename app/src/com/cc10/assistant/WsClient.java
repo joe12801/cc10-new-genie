@@ -74,8 +74,19 @@ final class WsClient {
     private void runLoop() {
         String reason = "closed";
         try {
-            URL u = new URL(url);
-            String scheme = u.getProtocol();
+            // java.net.URL 不认 ws/wss 协议，换成等价的 http/https 只用来拆 host/port/path
+            String raw = url;
+            String scheme;
+            if (raw.startsWith("wss://")) {
+                scheme = "wss";
+                raw = "https://" + raw.substring(6);
+            } else if (raw.startsWith("ws://")) {
+                scheme = "ws";
+                raw = "http://" + raw.substring(5);
+            } else {
+                throw new IOException("unsupported ws url: " + url);
+            }
+            URL u = new URL(raw);
             String host = u.getHost();
             int port = u.getPort() > 0 ? u.getPort() : ("wss".equals(scheme) ? 443 : 80);
             String path = u.getFile();
