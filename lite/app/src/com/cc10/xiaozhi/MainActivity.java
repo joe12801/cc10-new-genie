@@ -42,7 +42,7 @@ public class MainActivity extends Activity {
     static final int COLOR_BUBBLE_AI = 0xFF1E2740;
 
     OrbView orb;
-    TextView stateText, hintText, userText, aiText, pillText, logText, contBtn;
+    TextView stateText, hintText, userText, aiText, pillText, logText, contBtn, floatBtn;
     EditText input;
     Handler handler = new Handler();
     float phase;
@@ -72,6 +72,10 @@ public class MainActivity extends Activity {
             if (contBtn != null) {
                 boolean on = svc != null && "1".equals(svc.cfg("xz_continue", "1"));
                 contBtn.setText("连续对话 " + (svc == null ? "-" : (on ? "开" : "关")));
+            }
+            if (floatBtn != null) {
+                boolean on = svc != null && svc.overlay != null && svc.overlay.isAttached();
+                floatBtn.setText("悬浮球 " + (on ? "开" : "关"));
             }
             if (xz != null) {
                 String stt = xz.lastStt == null ? "" : xz.lastStt;
@@ -202,6 +206,23 @@ public class MainActivity extends Activity {
             }
         });
         tools.addView(contBtn);
+        floatBtn = smallBtn("悬浮球 开", new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                LiteService svc = LiteService.get();
+                if (svc == null) { toast("服务还没起来，稍等一下"); return; }
+                boolean on = svc.overlay != null && svc.overlay.isAttached();
+                if (on) {
+                    svc.setCfg("xz_float", "0");
+                    svc.detachOverlay();
+                    toast("已关闭悬浮球");
+                } else {
+                    svc.setCfg("xz_float", "1");
+                    boolean ok = svc.ensureOverlay();
+                    toast(ok ? "已开启悬浮球" : "悬浮球没挂上：请给「显示在其他应用上层」权限");
+                }
+            }
+        });
+        tools.addView(floatBtn);
         tools.addView(smallBtn("模拟唤醒", new View.OnClickListener() {
             @Override public void onClick(View v) {
                 LiteService svc = LiteService.get();

@@ -51,6 +51,7 @@ public class LiteService extends Service {
     LiteMusic music;
     LiteTools tools;
     volatile XiaozhiBridge xz;
+    volatile LiteOverlay overlay;
 
     SoundPool wakePool;
     int wakeSoundId;
@@ -97,8 +98,37 @@ public class LiteService extends Service {
         } catch (Throwable e) {
             Log.e(TAG, "xz init failed", e);
         }
+        ensureOverlay();
         precacheQuickLines();
         Log.i(TAG, "lite service started");
+    }
+
+    /** 有悬浮窗权限就把悬浮球挂上（xz_float=0 时不挂）；没权限返回 false，界面开关可再试。 */
+    boolean ensureOverlay() {
+        if (!"1".equals(cfg("xz_float", "1"))) return false;
+        LiteOverlay o = overlay;
+        if (o != null && o.isAttached()) return true;
+        try {
+            o = new LiteOverlay(this);
+            if (o.attach()) {
+                overlay = o;
+                Log.i(TAG, "lite overlay: attached");
+                return true;
+            }
+            Log.w(TAG, "lite overlay: attach failed (no SYSTEM_ALERT_WINDOW?)");
+        } catch (Throwable e) {
+            Log.w(TAG, "lite overlay: attach err " + e);
+        }
+        return false;
+    }
+
+    void detachOverlay() {
+        LiteOverlay o = overlay;
+        overlay = null;
+        if (o != null) {
+            try { o.detach(); } catch (Throwable ignored) {}
+        }
+        Log.i(TAG, "lite overlay: detached");
     }
 
     @Override
@@ -117,6 +147,7 @@ public class LiteService extends Service {
     @Override
     public void onDestroy() {
         Log.i(TAG, "lite service destroy");
+        detachOverlay();
         try { if (xz != null) xz.shutdown(); } catch (Throwable ignored) {}
         try { if (music != null) music.release(); } catch (Throwable ignored) {}
         try { if (wakePool != null) wakePool.release(); } catch (Throwable ignored) {}
@@ -148,7 +179,13 @@ public class LiteService extends Service {
         }
         if (i.hasExtra("xz_status")) {
             Log.i(TAG, "lite status: " + (xz == null ? "xz=null" : xz.status())
-                    + " music=" + (music == null ? "null" : music.stateText()));
+                    + " music=" + (music == null ? "null" : music.stateText())
+                    + " overlay=" + (overlay != null && overlay.isAttached() ? "on" : "off"));
+        }
+        if (i.hasExtra("xz_float")) {
+            boolean on = i.getBooleanExtra("xz_float", true);
+            setCfg("xz_float", on ? "1" : "0");
+            if (on) ensureOverlay(); else detachOverlay();
         }
         if (i.hasExtra("xz_audio_file")) {
             final String p = i.getStringExtra("xz_audio_file");

@@ -70,7 +70,7 @@ App 内 `startMuteLoop()` 每 **120ms** 重置 genie 组为 0（genie 每次播�
 本地 sherpa-onnx KWS 唤醒「小智小智」→ 小智云协议（OTA→WSS→Opus 双向）→ 直接对接小智云端，
 **不需要原厂 genie、不需要大模型服务器**，保留最常用的动作（点歌/歌单/我喜欢的/最近播放/切歌、开应用、音量、报时、回桌面）；
 带**连续对话**（照 phone-assistant / `xiaozhi-assistant` 抄的 90s 会话 + 自动续听）、**本地零模型快答**（freefall 思路）、
-**warm 低延迟播报**、**开机自启**。
+**warm 低延迟播报**、**开机自启**、**悬浮球 + 悬浮对话面板**（照 phone-assistant 的 AssistantOverlay 移植）。
 不装 `com.cc10.assistant` 也能单独跑，对 1GB 内存的 CC10 更轻（APK ~29.7MB，Opus 同样走原生 `libopus.so`）。
 
 ```
@@ -81,7 +81,8 @@ lite/
     LiteQuick.java        本地零模型快答白名单解析（音乐/音量/开应用/回桌面/重启设备/报时）+ 固定文案
     LiteTools.java        9 个 MCP 工具：music_play / music_playlist / music_control / app_open / app_list / volume / time_now / home / device_reboot
     LiteMusic.java        Meow Music 播放器：单曲 /stream_pcm、歌单/我喜欢 /api/user/playlists、最近播放 /api/history、队列+预取切歌，MediaPlayer STREAM_ALARM
-    MainActivity.java     深色状态页 + 打字发送 + 「连续对话 开/关」开关
+    LiteOverlay.java      悬浮球 + 悬浮对话面板（TYPE_APPLICATION_OVERLAY，状态变色/拖动贴边/气泡/打字/麦克风按钮/6s 自动收起）
+    MainActivity.java     深色状态页 + 打字发送 + 「连续对话 开/关」「悬浮球 开/关」开关
     BootReceiver.java     开机自启（BOOT_COMPLETED / QUICKBOOT_POWERON）+ 确保无线 adb 5555
     OpusCodec/WsClient/XiaozhiClient/OtaClient/XzRecorder/XzPlayer/Kws/KwsModel/WakeWords  复用完整版底层（只改 package）
   app/jni/xzopus.c        JNI 包装（符号改为 Java_com_cc10_xiaozhi_OpusCodec_*）
@@ -138,14 +139,22 @@ lite/
   日志 `lite boot: service.d start[ service]`（`log -p i -t CC10Assistant`）。BootReceiver 仍保留（换 ROM / 关掉拦截时可用）。
 - **播报中可打断**：TTS 期间同时跑 KWS，再喊一声「小智小智」→ `barge-in wake` 立刻停播、`abort` 旧轮次、重新开麦听（10s 无人声超时回待命）。
 - **语气词过滤**：只有语气词/噪音的 stt（嗯/哦/啊/嗯嗯…长度≤3）直接丢弃 `abort("noise")` 回待命，不触发 LLM 闲聊。
-- **界面**（`MainActivity`，手机 App 风格）：沉浸全屏 + 按状态变色的呼吸球（待命蓝/唤醒青/听绿/思考黄/说话紫）+ 你/小智对话气泡 + 能力标签 + 底部输入栏；点球=模拟唤醒；顶部「连续对话 开/关」按钮。
+- **界面**（`MainActivity`，手机 App 风格）：沉浸全屏 + 按状态变色的呼吸球（待命蓝/唤醒青/听绿/思考黄/说话紫）+ 你/小智对话气泡 + 能力标签 + 底部输入栏；点球=模拟唤醒；顶部「连续对话 开/关」「悬浮球 开/关」按钮。
+- **悬浮球 + 悬浮面板**（`LiteOverlay`，照 phone-assistant `AssistantOverlay` / `OrbView` / `MicButton` 移植，Java 重写）：
+  - 84px 悬浮球常驻在所有应用/桌面之上（`TYPE_APPLICATION_OVERLAY`，`SYSTEM_ALERT_WINDOW` 是 appop，`deploy.sh` 安装后自动 `appops set … allow`）；
+    颜色/表情随状态变（待命蓝眼睛眨眼 / 唤醒·在听绿+小嘴 / 思考橙三点 / 说话亮蓝竖条 / 离线灰闭眼），可拖动、松手吸到最近一侧，位置存 `xz.xml` 的 `float_x/float_y`；
+  - 点球 = 展开底部面板并直接开麦（`debugWake`）；说「小智小智」唤醒或云端回复时面板自动升起；面板里：你/小智气泡（轮询 `xz.lastStt/lastReply`，
+    quick 快答也把 `lastReply = say` 落下来）、状态提示行、底部麦克风按钮（待命白=按我说 / 在听绿+波纹 / 想和说压暗=点一下打断，对应 `debugWake` / `interrupt("overlay")`）、
+    标题栏「连续对话 开/关」、「⌨」打字行（默认藏，点开才去掉 `FLAG_NOT_FOCUSABLE` 抢焦点弹输入法，发送走 `xz.sendText`）、「✕」收起；
+  - 面板收起只是最小化，球还在；回到待命 6 秒没动静自动收起（正在打字时不收）；`xz_float=0` 关掉悬浮球，默认开（`1`）。
+    注意：该 CC10 ROM 上三方 App 的悬浮窗可正常挂载（`dumpsys window windows` 里 `appop=SYSTEM_ALERT_WINDOW`），不像 BOOT_COMPLETED 被拦。
 - 应用解析：`LiteService.APP_ALIAS` 别名表 + `CATEGORY_LAUNCHER/LEANBACK_LAUNCHER` 动态列表模糊匹配，
   过滤 `com.alibaba*/com.aliyun*/com.ailabs*/com.aligenie*`；别名命中时播报用别名原文（如「红果短剧」）。
 - 调试入口（`am start-foreground-service -n com.cc10.xiaozhi/.LiteService …`）：
-  `--es xz_text "…"` 打字直达云端、`--ez xz_wake_now true` 模拟唤醒、`--ez xz_status true` 状态行（含 `cont=on/off session=Ns`）、
+  `--es xz_text "…"` 打字直达云端、`--ez xz_wake_now true` 模拟唤醒、`--ez xz_status true` 状态行（含 `cont=on/off session=Ns overlay=on/off`）、
   `--es xz_audio_file <16k s16le pcm>` 文件当麦克风上行（要求待命态）、`--es xz_kws_file <wav>` 离线测唤醒、`--es xz_play_wav <wav>` 从喇叭放（测放歌中唤醒/续听轮说话）、
   `--es xz_music_token <token>` 写音乐服务器设备 token、`--es xz_music_playlist <歌单/歌手>` 直接测歌单播放、
-  `--ez xz_reboot true` 直接测重启设备。
+  `--ez xz_reboot true` 直接测重启设备、`--ez xz_float true/false` 开关悬浮球。
 - 构建环境（本机 `E:/cc10-build`）：JDK17、`bt/android-10`（d8/aapt2/zipalign/apksigner）、平台 android-8.1.0、sherpa-onnx jar+so、zig 0.13.0 交叉编 `libxzopus.so`。
 - 实测（CC10 `192.168.2.230:5555`，包 29.7MB，12-17）：
   - 连续对话：`xz_audio_file q_open.pcm`（打开设置）→ 本地 `open(设置)` → `quick done 1666ms` → `follow-up in 400ms (session left 88s)` → `listen start follow-up` → 10s 无人 → `listen timeout follow=true | 续听沉默` → 回 KWS（`session=0`）。
@@ -165,6 +174,13 @@ lite/
     - ROM 拦截：重启后 `BOOT_COMPLETED` 投递到 `com.cc10.xiaozhi/.BootReceiver` 被系统丢弃（`process is not permitted` / `am_broadcast_discard_app`），
       BootReceiver 未执行 → 加 `service.d/cc10_xiaozhi.sh` 后再次重启，**无需手工操作**：`am_proc_start ... com.cc10.xiaozhi/.LiteService`（20:49:01）、服务就绪待命；
     - 云端工具：`xz_text '重启天猫精灵'` → `tool> device_reboot {} (37ms) -> 好的，大约三秒后重启天猫精灵设备…` → 回复「好喔，天猫精灵马上重启啦」→ 重启后脚本又自动拉起，`lite status: state=standby … cont=on session=0 music=idle`。
+  - 悬浮球（12-17 21:03–21:09 真机复验，设备 1280x800 / density 1）：
+    - 挂载：`lite overlay: attached`，`dumpsys window windows` 见 `Window{… com.cc10.xiaozhi} appop=SYSTEM_ALERT_WINDOW`，状态行 `overlay=on`；桌面/系统设置上面都能看到右侧 84px 蓝色双眼球；
+    - 点球：`input tap` 球心 → 面板升起 + `xz wake hit: 小智小智` → `listen start`，面板里绿波纹麦克风 + 「在听…」；
+    - 对话：监听中说「打开设置」→ 本地快答气泡「打开设置。」/「好的。」，面板盖在已打开的系统设置之上；续听/播完回待命 6 秒后面板自动收起、球回到右侧；
+    - 拖动：`input swipe` 球到左侧 → 吸边 `float_x=6 float_y=280`，再拖回右侧 `float_x=1190`；
+    - 打字：点「⌨」出输入行，输入 hello 点「发送」→ `xz sendText: hell` → 云端回复气泡「那先这样呀，」；点「✕」收起回球；
+    - 开关：`--ez xz_float false` → `lite overlay: detached`（窗口数 0），`true` → `attached`（窗口数 1）。
 
 ## 目录
 

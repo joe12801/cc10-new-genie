@@ -850,6 +850,7 @@ final class XiaozhiBridge {
                         cloudFallback = true;   // 本地 TTS 念不出来时退回云端（time_now）
                     }
                     if (say != null) {
+                        lastReply = say;
                         markTurn(T_TTS);
                         spoken = svc.quickSpeak(say);
                     }

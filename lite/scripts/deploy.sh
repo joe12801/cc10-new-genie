@@ -33,6 +33,8 @@ APK="E:/cc10-build/lite/build/lite.apk"
 SZ=$(wc -c < "$APK" | tr -d ' ')
 $ADB push "$APK" /data/local/tmp/lite.apk > /dev/null
 $ADB shell "cat /data/local/tmp/lite.apk | cmd package install -r -t -g -S $SZ" | tail -2
+# 悬浮球权限：SYSTEM_ALERT_WINDOW 是 appop，install -g 不授，这里补上
+$ADB shell "appops set com.cc10.xiaozhi SYSTEM_ALERT_WINDOW allow" >/dev/null 2>&1 || true
 $ADB shell "am force-stop com.cc10.xiaozhi; sleep 1; am start-foreground-service -n com.cc10.xiaozhi/.LiteService" > /dev/null
 
 # 开机自启脚本（Magisk service.d）：这台 CC10 的 ROM 拦截 BOOT_COMPLETED 拉起三方 App，

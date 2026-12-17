@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <!-- 小智精简版：本地 sherpa 唤醒 + 小智云协议（OTA/WSS/Opus 双向）
          + 7 个 MCP 工具（点歌/音乐控制/开应用/应用列表/音量/时间/回桌面）。
