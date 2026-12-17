@@ -56,6 +56,9 @@ final class XiaozhiClient {
 
     boolean isReady() { return ready; }
 
+    /** 服务端 hello 里报的 TTS 采样率（默认 24000），给播放器预热用。 */
+    int ttsSampleRate() { return ttsRate; }
+
     void connect() {
         Map<String, String> h = new LinkedHashMap<String, String>();
         h.put("Protocol-Version", "1");

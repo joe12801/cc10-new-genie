@@ -9,6 +9,7 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.media.AudioManager;
+import android.media.MediaPlayer;
 import android.media.SoundPool;
 import android.os.Build;
 import android.os.IBinder;
@@ -17,10 +18,15 @@ import android.util.Log;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 小智精简版后台服务：只做三件事
@@ -62,6 +68,10 @@ public class LiteService extends Service {
         }
     }
 
+    void setCfg(String k, String v) {
+        try { sp.edit().putString(k, v).apply(); } catch (Exception ignored) {}
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -87,6 +97,7 @@ public class LiteService extends Service {
         } catch (Throwable e) {
             Log.e(TAG, "xz init failed", e);
         }
+        precacheQuickLines();
         Log.i(TAG, "lite service started");
     }
 
@@ -246,6 +257,140 @@ public class LiteService extends Service {
         if (wakeReady) {
             try { wakePool.play(wakeSoundId, 1.0f, 1.0f, 1, 0, 1.0f); } catch (Exception ignored) {}
         }
+    }
+
+    // ------------------------------------------------------------ 本地快答 TTS（局域网 TTS 服务）
+
+    /** 固定快答文案：服务起来后后台预合成缓存，说命令时 0 网络等待直接出声。 */
+    static final String[] QUICK_FIXED = {
+            "已暂停播放。", "继续播放。", "已停止播放。",
+            "已静音。", "已取消静音。", "音量已调大。", "音量已调小。", "音量已调好。",
+            "已回到桌面。", "好的。"
+    };
+
+    final Object quickTtsLock = new Object();
+
+    private File quickTtsFile(String text) {
+        String voice = cfg("tts_voice", "zh-CN-XiaoxiaoNeural");
+        String hash = Integer.toHexString((voice + "|" + text).hashCode());
+        File dir = new File(getCacheDir(), "ttscache");
+        if (!dir.exists()) dir.mkdirs();
+        return new File(dir, hash + ".mp3");
+    }
+
+    private boolean quickTtsFetch(String text, File out) {
+        HttpURLConnection c = null;
+        try {
+            String base = cfg("tts_url", "http://192.168.2.221:5050/tts");
+            String voice = cfg("tts_voice", "zh-CN-XiaoxiaoNeural");
+            String u = base + (base.contains("?") ? "&" : "?") + "text="
+                    + URLEncoder.encode(text, "UTF-8") + "&voice=" + URLEncoder.encode(voice, "UTF-8");
+            c = (HttpURLConnection) new URL(u).openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(5000);
+            int code = c.getResponseCode();
+            if (code != 200) {
+                Log.w(TAG, "lite quick tts http=" + code);
+                return false;
+            }
+            File tmp = new File(out.getAbsolutePath() + ".tmp");
+            InputStream is = c.getInputStream();
+            FileOutputStream fo = new FileOutputStream(tmp);
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = is.read(buf)) > 0) fo.write(buf, 0, n);
+            fo.close();
+            is.close();
+            if (tmp.length() > 1024) {
+                if (out.exists()) out.delete();
+                if (!tmp.renameTo(out)) {
+                    tmp.delete();
+                    return false;
+                }
+                return true;
+            }
+            tmp.delete();
+            return false;
+        } catch (Throwable e) {
+            Log.w(TAG, "lite quick tts err: " + e);
+            return false;
+        } finally {
+            if (c != null) {
+                try { c.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    /** 同步放一个本地 mp3（STREAM_ALARM）；返回是否正常放完。 */
+    private boolean quickPlayFile(File f) {
+        MediaPlayer mp = null;
+        final boolean[] err = {false};
+        try {
+            final CountDownLatch done = new CountDownLatch(1);
+            mp = new MediaPlayer();
+            mp.setAudioStreamType(AudioManager.STREAM_ALARM);
+            mp.setDataSource(f.getAbsolutePath());
+            mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                @Override public void onCompletion(MediaPlayer m) { done.countDown(); }
+            });
+            mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                @Override public boolean onError(MediaPlayer m, int what, int extra) {
+                    err[0] = true;
+                    done.countDown();
+                    return true;
+                }
+            });
+            mp.prepare();
+            int dur = 0;
+            try { dur = mp.getDuration(); } catch (Exception ignored) {}
+            mp.start();
+            long waitMs = dur > 0 ? dur + 1500L : 8000L;
+            boolean finished = done.await(waitMs, TimeUnit.MILLISECONDS);
+            return finished && !err[0];
+        } catch (Throwable e) {
+            Log.w(TAG, "lite quick play err: " + e);
+            return false;
+        } finally {
+            if (mp != null) {
+                try { mp.stop(); } catch (Exception ignored) {}
+                try { mp.release(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    /**
+     * 本地快答出声：走局域网 TTS（tts_url 默认 192.168.2.221:5050）合成并缓存，
+     * 固定文案预合成后直接放；拿不到或放失败返回 false，由调用方决定退回云端。
+     */
+    boolean quickSpeak(String text) {
+        if (text == null || text.trim().length() == 0) return false;
+        File f = quickTtsFile(text);
+        synchronized (quickTtsLock) {
+            if (!(f.isFile() && f.length() > 1024)) {
+                if (!quickTtsFetch(text, f)) return false;
+            }
+        }
+        return quickPlayFile(f);
+    }
+
+    /** 服务启动后台预合成固定快答文案（只做一次，落盘缓存后续秒回）。 */
+    void precacheQuickLines() {
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try { Thread.sleep(1500); } catch (InterruptedException e) { return; }
+                for (String s : QUICK_FIXED) {
+                    try {
+                        File f = quickTtsFile(s);
+                        synchronized (quickTtsLock) {
+                            if (!(f.isFile() && f.length() > 1024)) quickTtsFetch(s, f);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                Log.i(TAG, "lite quick cache ready");
+            }
+        }, "xz-quick-cache");
+        t.setDaemon(true);
+        t.start();
     }
 
     // ------------------------------------------------------------ 工具实现：音乐
@@ -554,6 +699,7 @@ public class LiteService extends Service {
                 + (b.enabled ? "" : "（已禁用）"));
         if (b != null && b.wakeWord != null) sb.append("  唤醒词：").append(b.wakeWord);
         sb.append("\n音乐：").append(music == null ? "无" : music.stateText());
+        if (b != null) sb.append("  连续对话：").append("1".equals(cfg("xz_continue", "1")) ? "开" : "关");
         if (b != null && b.lastStt != null && b.lastStt.length() > 0) sb.append("\n上次听到：").append(b.lastStt);
         if (b != null && b.lastReply != null && b.lastReply.length() > 0) sb.append("\n上次回答：").append(b.lastReply);
         return sb.toString();

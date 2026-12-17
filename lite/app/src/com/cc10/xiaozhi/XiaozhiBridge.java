@@ -24,10 +24,17 @@ import java.util.concurrent.TimeUnit;
  *        │ 断线/失败                │ 播完/超时                                 v
  *        └────────────────────────┴────────── SPEAKING <──(tts start)──── THINKING
  *
- * 相比旧版 CC10 助手（XiaozhiBridge.java in ../app）：
- *  - 不再依赖 5000 行的 AssistantService，只依赖精简的 LiteService；
- *  - MCP 不再空应答，tools/list 报 7 个工具（点歌/音乐控制/开应用/应用列表/音量/时间/回桌面）；
- *  - 唤醒时如果音乐在放，先暂停，免得麦克风里全是歌声。
+ * 多轮对话（照 phone-ai-assistant 的 sessionUntil 逻辑抄过来）：
+ *  - 听到真话（stt 非语气词）→ sessionUntil = now + 90s，会话一直续着；
+ *  - TTS 念完 → 若在连续对话会话内（且不是打字、音乐没在放）→ 400ms 后直接续听 follow-up，
+ *    下一句不用再喊唤醒词；
+ *  - follow-up 10 秒没人说话 / 听到的只是语气词 → 会话结束回待命，重新等唤醒词。
+ *
+ * 提速（照 freefall 思路）：
+ *  - 待命时预热 AudioTrack（XzPlayer.warm），首帧 TTS 到了直接写；
+ *  - 本地即时命令（LiteQuick）：暂停播放/静音/打开设置/回桌面/现在几点等，stt 一到
+ *    直接本地干 + 局域网 TTS 快答（固定文案预合成缓存），不走云端大模型；
+ *  - 每轮打 LATENCY 分段计时（唤醒→开麦→识别→首句→起播→首音→念完），看瓶颈在哪。
  */
 final class XiaozhiBridge {
 
@@ -47,6 +54,24 @@ final class XiaozhiBridge {
     private static final int LISTEN_MAX_MS = 30000;
     /** 本地「像人声」的电平阈值（安静房间实测底噪峰值 ~800）。 */
     private static final int VOICE_PEAK = 1500;
+
+    /** 一场连续对话的静默上限（phone-ai-assistant SESSION_IDLE_MS）：最后一句之后晾 90s 回待命。 */
+    private static final long SESSION_IDLE_MS = 90000L;
+    /** 连续对话：TTS 念完隔多久续听（phone TAIL_CHAT_MS=400）。 */
+    private static final long TAIL_CHAT_MS = 400L;
+    /** 回唤醒词待命：TTS 念完隔多久重开 KWS（留一点喇叭尾音）。 */
+    private static final long TAIL_WAKE_MS = 300L;
+    /** 本地快答念完后压制云端残余 TTS 的窗口（phone QUICK_TAIL_MS=1500）。 */
+    private static final long QUICK_TAIL_MS = 1500L;
+
+    // ---- 六钟打点（照 freefall 的 six clocks / phone TurnClock）----
+    private static final int T_WAKE = 0;
+    private static final int T_LISTEN = 1;
+    private static final int T_STT = 2;
+    private static final int T_REPLY = 3;
+    private static final int T_TTS = 4;
+    private static final int T_FIRST = 5;
+    private static final int T_STOP = 6;
 
     private final Context ctx;
     private final LiteService svc;
@@ -77,6 +102,19 @@ final class XiaozhiBridge {
     private volatile boolean textTurn;
     /** 这次唤醒顺手暂停了音乐：如果用户没说话（听音超时），把音乐接着放。 */
     private volatile boolean wakePausedMusic;
+    /** 连续对话的会话截止时间（elapsedRealtime）；0 表示不在会话里。 */
+    private volatile long sessionUntil;
+    /** 本地快答正在进行：云端这一轮推来的 reply/tts 全部丢弃。 */
+    private volatile boolean quickBusy;
+    /** 本地快答结束后再压云端残余 TTS 到这个时刻（elapsedRealtime）。 */
+    private volatile long quickUntil;
+    /** 最近一轮的 LATENCY 摘要（调试/状态用）。 */
+    volatile String lastLatency = "";
+
+    private final Object clockLock = new Object();
+    private long turnId;
+    private long turnStartAt;
+    private final long[] marks = new long[7];
 
     XiaozhiBridge(LiteService svc) {
         this.svc = svc;
@@ -96,7 +134,7 @@ final class XiaozhiBridge {
         reconnectTries = 0;
         netExec = Executors.newSingleThreadExecutor();
         wakeExec = Executors.newSingleThreadExecutor();
-        Log.i(TAG, "xz start wake=" + wakeWord);
+        Log.i(TAG, "xz start wake=" + wakeWord + " continue=" + svc.cfg("xz_continue", "1"));
         netExec.submit(new Runnable() {
             @Override public void run() { connectLoop(); }
         });
@@ -116,6 +154,58 @@ final class XiaozhiBridge {
         if (c != null) c.close();
         if (netExec != null) netExec.shutdownNow();
         if (wakeExec != null) wakeExec.shutdownNow();
+    }
+
+    // ------------------------------------------------------------ 六钟打点
+
+    private void beginTurn(int stage) {
+        synchronized (clockLock) {
+            long now = SystemClock.elapsedRealtime();
+            turnId++;
+            turnStartAt = now;
+            Arrays.fill(marks, 0L);
+            marks[stage] = now;
+        }
+    }
+
+    private void markTurn(int stage) {
+        synchronized (clockLock) {
+            if (turnStartAt == 0L) {
+                long now = SystemClock.elapsedRealtime();
+                turnId++;
+                turnStartAt = now;
+                Arrays.fill(marks, 0L);
+                marks[stage] = now;
+                return;
+            }
+            if (marks[stage] == 0L) marks[stage] = SystemClock.elapsedRealtime();
+        }
+    }
+
+    private void span(StringBuilder sb, String name, int a, int b) {
+        long x = marks[a], y = marks[b];
+        if (x > 0 && y > 0 && y >= x) sb.append(" ").append(name).append("=").append(y - x).append("ms");
+    }
+
+    private void logTurn(String why) {
+        String line;
+        synchronized (clockLock) {
+            if (turnStartAt == 0L) return;
+            StringBuilder sb = new StringBuilder();
+            sb.append("turn#").append(turnId);
+            span(sb, "唤醒→开麦", T_WAKE, T_LISTEN);
+            span(sb, "开麦→识别", T_LISTEN, T_STT);
+            span(sb, "识别→首句", T_STT, T_REPLY);
+            span(sb, "识别→起播", T_STT, T_TTS);
+            span(sb, "识别→首音", T_STT, T_FIRST);
+            span(sb, "起播→首音", T_TTS, T_FIRST);
+            span(sb, "首音→念完", T_FIRST, T_STOP);
+            span(sb, "唤醒→首音", T_WAKE, T_FIRST);
+            if (why != null && why.length() > 0) sb.append(" | ").append(why);
+            line = sb.toString();
+        }
+        lastLatency = line;
+        Log.i(TAG, "xz latency " + line);
     }
 
     // ------------------------------------------------------------ 连接
@@ -243,6 +333,9 @@ final class XiaozhiBridge {
     private void onConnClosed(Conn conn, String reason) {
         if (client != conn.c) return;
         Log.w(TAG, "xz conn lost: " + reason);
+        sessionUntil = 0;
+        quickBusy = false;
+        quickUntil = 0;
         stopListening();
         player.stop();
         stopKws();
@@ -258,6 +351,8 @@ final class XiaozhiBridge {
         if (state == S_CONNECTING) {
             state = S_READY;
             Log.i(TAG, "xz ready (standby)");
+            // freefall 的 warm 思路：待命就把 AudioTrack 建好，首帧 TTS 到直接写
+            player.warm(c.ttsSampleRate());
             startKws();
         }
     }
@@ -313,12 +408,16 @@ final class XiaozhiBridge {
             // 说话/思考时也开着唤醒检测：用户再喊一声「小智小智」立刻掐掉当前播报重新听（打断）
             lastWakeAt = now;
             textTurn = false;
+            quickBusy = false;
+            quickUntil = 0;
             stopKws();
             stopListening();
             player.stop();
             XiaozhiClient old = client;
             if (old != null) old.abort();
             state = S_WAKING;
+            sessionUntil = now + SESSION_IDLE_MS;
+            beginTurn(T_WAKE);
             Log.i(TAG, "xz barge-in wake: " + kw + " from=" + stateName(st));
             ExecutorService ex0 = wakeExec;
             if (ex0 != null && !ex0.isShutdown()) {
@@ -335,6 +434,7 @@ final class XiaozhiBridge {
         lastWakeAt = now;
         textTurn = false;
         state = S_WAKING;
+        beginTurn(T_WAKE);
         Log.i(TAG, "xz wake hit: " + kw);
         ExecutorService ex = wakeExec;
         if (ex == null || ex.isShutdown()) return;
@@ -355,7 +455,7 @@ final class XiaozhiBridge {
                 }
             } catch (Throwable ignored) {}
             svc.playWake();
-            // 等应答音放出去再开麦，免得把它自己录进去（wake.wav 提示音约 0.65s，留一点输出余响）
+            // 等应答音放出去再开麦，免得把它自己录进去（wake.wav 提示音 0.15~0.65s，留一点输出余响）
             Thread.sleep(700);
             XiaozhiClient c = client;
             if (c == null || !c.isReady()) {
@@ -407,6 +507,11 @@ final class XiaozhiBridge {
         listenStartAt = now;
         lastVoiceAt = now;
         followUpListen = followUp;
+        if (sessionUntil == 0L) sessionUntil = now + SESSION_IDLE_MS;
+        synchronized (clockLock) {
+            if (turnStartAt == 0L || marks[T_STOP] != 0L) beginTurn(T_LISTEN);
+            else if (marks[T_LISTEN] == 0L) marks[T_LISTEN] = now;
+        }
         c.startListening("auto");
         Log.i(TAG, "xz listen start" + (followUp ? " follow-up" : ""));
         final XzRecorder rr = r;
@@ -479,6 +584,8 @@ final class XiaozhiBridge {
         long now = SystemClock.elapsedRealtime();
         listenStartAt = now;
         lastVoiceAt = now;
+        sessionUntil = now + SESSION_IDLE_MS;
+        beginTurn(T_LISTEN);
         state = S_LISTENING;
         c.startListening("auto");
         Log.i(TAG, "xz listen start file=" + path);
@@ -521,11 +628,14 @@ final class XiaozhiBridge {
         t.start();
     }
 
-    /** 听了一会儿没人说话：收麦回待命，重新等唤醒词。 */
+    /** 听了一会儿没人说话：收麦回待命，重新等唤醒词（也代表这场连续对话结束了）。 */
     private void listenTimeout() {
         if (state != S_LISTENING) return;
+        boolean wasFollow = followUpListen;
         stopListening();
         state = S_READY;
+        sessionUntil = 0;   // 沉默就是这场对话结束了，别再续听（phone watchdog 同款）
+        logTurn(wasFollow ? "续听沉默" : "沉默");
         // 唤醒后没人说话（误唤醒/只是想接着听歌）：把刚才暂停的音乐续上
         if (wakePausedMusic) {
             wakePausedMusic = false;
@@ -592,10 +702,17 @@ final class XiaozhiBridge {
             Log.i(TAG, "xz stt ignored state=" + state + ": " + text);
             return;
         }
+        if (quickBusy) {
+            Log.i(TAG, "xz stt ignored (quick): " + text);
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
         if (!textTurn && isNoiseFiller(text)) {
             Log.i(TAG, "xz stt filler ignored: " + text);
             stopListening();
             state = S_READY;
+            sessionUntil = 0;   // 噪音：这场会话结束，回待命
+            logTurn("噪音");
             if (wakePausedMusic) {
                 wakePausedMusic = false;
                 try {
@@ -609,29 +726,232 @@ final class XiaozhiBridge {
             startKws();
             return;
         }
+        // 真听到人说话了，会话往后延：连续对话是「说到你不想说为止」（phone 同款）
+        sessionUntil = now + SESSION_IDLE_MS;
+        lastVoiceAt = now;
+        if (quickUntil != Long.MAX_VALUE) quickUntil = 0L;
+        markTurn(T_STT);
         lastStt = text;
         wakePausedMusic = false;   // 用户真说话了：音乐先保持暂停，由用户决定要不要「继续播放」
         Log.i(TAG, "xz stt: " + text);
+        // 本地即时命令（freefall 零模型快答）：命中就本地干 + 本地出声，不上去问云端大模型
+        if (!textTurn) {
+            LiteQuick.Cmd q = LiteQuick.parse(text);
+            if (q != null && canQuick(q)) {
+                Log.i(TAG, "xz quick: " + text + " -> " + q);
+                stopListening();
+                runQuick(q, text);
+                return;
+            }
+        }
         stopListening();
         state = S_THINKING;
         Log.i(TAG, "xz -> thinking");
     }
 
+    /** 这个本地命令现在能不能直接办（办不了就交云端，别硬答）。 */
+    private boolean canQuick(LiteQuick.Cmd q) {
+        // 报时/日期不本地快答：局域网 TTS 现场合成要 ~5s，云端 time_now 首音只要 ~1.9s（实测）
+        if (q.kind == LiteQuick.K_CLOCK) return false;
+        if (q.kind == LiteQuick.K_OPEN_APP) {
+            try {
+                return svc.resolveApp(q.app) != null;
+            } catch (Throwable e) {
+                return false;
+            }
+        }
+        if (q.kind == LiteQuick.K_MUSIC) {
+            if (svc.music == null) return false;
+            try {
+                // 唤醒时若音乐在放，wakeFlow 已经先把它暂停了；这时说「暂停播放」就本地确认一下，
+                // 说「继续播放」把 wakeFlow 暂停的那首接着放，不用再去云端绕一圈。
+                if ("pause".equals(q.action)) return svc.music.isActive();
+                if ("resume".equals(q.action)) return svc.music.isPaused();
+                if ("stop".equals(q.action)) return svc.music.isActive();
+            } catch (Throwable e) {
+                return false;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * 本地快答：把这一轮从云端手里接过来（phone runQuick 同款）。
+     * abort 掐掉云端这一轮，本地执行 + 局域网 TTS 出声；念完按连续对话规矩回到续听或唤醒待命。
+     */
+    private void runQuick(final LiteQuick.Cmd q, final String raw) {
+        final XiaozhiClient c = client;
+        quickBusy = true;
+        quickUntil = Long.MAX_VALUE;
+        state = S_SPEAKING;
+        textTurn = false;
+        final long t0 = SystemClock.elapsedRealtime();
+        markTurn(T_REPLY);
+        if (c != null && c.isReady()) c.abort("quick");
+        Log.i(TAG, "xz quick start: " + q);
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                boolean spoken = false;
+                boolean cloudFallback = false;
+                try {
+                    String say = null;
+                    if (q.kind == LiteQuick.K_MUSIC) {
+                        if ("pause".equals(q.action) && svc.music.isPaused()) {
+                            // 唤醒时已先暂停：直接本地回执，不再重复 pause
+                            say = "已暂停播放。";
+                        } else {
+                            String r = svc.musicControl(q.action);
+                            if (r.startsWith("已暂停") || r.startsWith("继续播放") || r.startsWith("已停止")) {
+                                if ("pause".equals(q.action)) say = "已暂停播放。";
+                                else if ("resume".equals(q.action)) say = "继续播放。";
+                                else say = "已停止播放。";
+                            } else {
+                                cloudFallback = true;   // 状态对不上（例如已经没在放）：交云端说清楚
+                            }
+                        }
+                    } else if (q.kind == LiteQuick.K_VOLUME) {
+                        if ("up".equals(q.action)) {
+                            svc.volumeAction("up", -1);
+                            say = "音量已调大。";
+                        } else if ("down".equals(q.action)) {
+                            svc.volumeAction("down", -1);
+                            say = "音量已调小。";
+                        } else if ("mute".equals(q.action)) {
+                            svc.volumeAction("mute", -1);
+                            say = "已静音。";
+                        } else if ("unmute".equals(q.action)) {
+                            svc.volumeAction("unmute", -1);
+                            say = "已取消静音。";
+                        } else if ("set".equals(q.action)) {
+                            svc.volumeAction("set", q.value);
+                            say = "音量已调好。";
+                        }
+                    } else if (q.kind == LiteQuick.K_OPEN_APP) {
+                        String r = svc.openAppByName(q.app);
+                        Log.i(TAG, "xz quick open: " + r);
+                        if (r.startsWith("已打开")) say = "好的。";
+                        else cloudFallback = true;
+                    } else if (q.kind == LiteQuick.K_HOME) {
+                        svc.goHome();
+                        say = "已回到桌面。";
+                    } else if (q.kind == LiteQuick.K_CLOCK) {
+                        say = LiteQuick.clockText(q.clockKind, System.currentTimeMillis());
+                        cloudFallback = true;   // 本地 TTS 念不出来时退回云端（time_now）
+                    }
+                    if (say != null) {
+                        markTurn(T_TTS);
+                        spoken = svc.quickSpeak(say);
+                    }
+                } catch (Throwable e) {
+                    Log.w(TAG, "xz quick err: " + e);
+                }
+                quickBusy = false;
+                quickUntil = SystemClock.elapsedRealtime() + QUICK_TAIL_MS;
+                markTurn(T_STOP);
+                logTurn("本地 " + q);
+                Log.i(TAG, "xz quick done in " + (SystemClock.elapsedRealtime() - t0)
+                        + "ms spoken=" + spoken + (cloudFallback && !spoken ? " -> fallback cloud" : ""));
+                if (cloudFallback && !spoken) {
+                    // 本地没办成 / 没念出来：退回云端处理这句话（此时已 abort 上一轮，用文字直发）
+                    quickUntil = 0L;
+                    XiaozhiClient cc = client;
+                    state = S_READY;
+                    if (cc != null && cc.isReady()) {
+                        sendText(raw);
+                    } else {
+                        startKws();
+                    }
+                    return;
+                }
+                state = S_READY;
+                resumeAfterSpeak();
+            }
+        }, "xz-quick");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** 一轮说完（云端 TTS 或本地快答）之后的去向：续听（连续对话）或回唤醒待命。 */
+    private void resumeAfterSpeak() {
+        if (stopped || !enabled || state != S_READY) return;
+        final long now = SystemClock.elapsedRealtime();
+        final boolean musicBusy = svc.music != null && svc.music.isActive() && !svc.music.isPaused();
+        // 连续对话默认开（与 phone-ai-assistant prefs.continuous 默认 true 一致），xz_continue=0 可关
+        final boolean continuous = "1".equals(svc.cfg("xz_continue", "1"));
+        final boolean inSession = now < sessionUntil;
+        final boolean wasText = textTurn;
+        textTurn = false;
+        final boolean cont = continuous && inSession && !wasText && !musicBusy;
+        if (musicBusy) Log.i(TAG, "xz no follow-up: music playing");
+        ExecutorService ex = wakeExec;
+        if (ex == null || ex.isShutdown()) {
+            sessionUntil = 0;
+            startKws();
+            return;
+        }
+        if (cont) {
+            Log.i(TAG, "xz follow-up in " + TAIL_CHAT_MS + "ms (session left "
+                    + ((sessionUntil - now) / 1000) + "s)");
+            ex.submit(new Runnable() {
+                @Override public void run() {
+                    try { Thread.sleep(TAIL_CHAT_MS); } catch (InterruptedException ignored) { return; }
+                    if (stopped || !enabled || state != S_READY) return;
+                    XiaozhiClient cc = client;
+                    if (cc == null || !cc.isReady()) {
+                        sessionUntil = 0;
+                        startKws();
+                        return;
+                    }
+                    if (SystemClock.elapsedRealtime() >= sessionUntil) {
+                        sessionUntil = 0;
+                        startKws();
+                        return;
+                    }
+                    if (!startListening(cc, true)) {
+                        Log.w(TAG, "xz follow-up mic failed");
+                        sessionUntil = 0;
+                        startKws();
+                    }
+                }
+            });
+        } else {
+            sessionUntil = 0;
+            ex.submit(new Runnable() {
+                @Override public void run() {
+                    try { Thread.sleep(TAIL_WAKE_MS); } catch (InterruptedException ignored) { return; }
+                    if (state == S_READY && !stopped && enabled) startKws();
+                }
+            });
+        }
+    }
+
     private void onReplyText(String text) {
+        if (quickBusy || SystemClock.elapsedRealtime() < quickUntil) {
+            Log.i(TAG, "xz reply ignored (quick): " + text);
+            return;
+        }
         if (state != S_THINKING && state != S_SPEAKING) {
             Log.i(TAG, "xz reply ignored state=" + state + ": " + text);
             return;
         }
         lastReply = text;
+        markTurn(T_REPLY);
         Log.i(TAG, "xz reply: " + text);
     }
 
     private void onTtsStart(int rate) {
+        long now = SystemClock.elapsedRealtime();
+        if (quickBusy || now < quickUntil) {
+            Log.i(TAG, "xz tts start ignored (quick)");
+            return;
+        }
         if (state != S_THINKING && state != S_LISTENING && state != S_SPEAKING) {
             Log.i(TAG, "xz tts start ignored state=" + state);
             return;
         }
         if (state == S_LISTENING) stopListening();
+        markTurn(T_TTS);
         player.start(rate);
         state = S_SPEAKING;
         Log.i(TAG, "xz tts start rate=" + rate);
@@ -639,11 +959,18 @@ final class XiaozhiBridge {
     }
 
     private void onTtsAudio(short[] pcm) {
+        if (quickBusy || SystemClock.elapsedRealtime() < quickUntil) return;
         if (state != S_SPEAKING) return;
+        markTurn(T_FIRST);
         player.write(pcm);
     }
 
     private void onTtsStop() {
+        long now = SystemClock.elapsedRealtime();
+        if (quickBusy || now < quickUntil) {
+            Log.i(TAG, "xz tts stop ignored (quick)");
+            return;
+        }
         if (state != S_SPEAKING && state != S_THINKING && state != S_LISTENING) {
             Log.i(TAG, "xz tts stop ignored state=" + state);
             return;
@@ -661,29 +988,12 @@ final class XiaozhiBridge {
                 player.finish();
                 int st = state;
                 if (st != S_SPEAKING && st != S_THINKING && st != S_LISTENING) return;
+                markTurn(T_STOP);
+                logTurn("播完");
                 state = S_READY;
-                // 音乐在放（或正在起播）时不要续听：麦克风会一直把歌识别成「嗯。」，
-                // 云端一轮轮回「嗯嗯～」死循环（2026-12-17 实测踩过）。回待命态等唤醒词。
-                boolean musicBusy = svc.music != null && svc.music.isActive() && !svc.music.isPaused();
-                // 连续对话默认关闭（xz_continue=1 才开）：实测开着时，播报尾音/环境杂音被云端
-                // 识别成「嗯。」会一轮接一轮自说自话（18:49 连续 80 秒），而且要每句都过云端 VAD。
-                // 默认一轮一唤醒，答完回 KWS 待命；想连聊再把 xz_continue 设成 1。
-                boolean cont = "1".equals(svc.cfg("xz_continue", "0")) && !textTurn && !musicBusy;
-                if (musicBusy) Log.i(TAG, "xz no follow-up: music playing");
-                textTurn = false;
-                try { Thread.sleep(cont ? 400 : 350); } catch (InterruptedException ignored) { return; }
-                if (stopped || !enabled || state != S_READY) return;
-                XiaozhiClient cc = client;
-                if (cc == null || !cc.isReady()) return;
-                if (cont) {
-                    // 连续对话（官方 auto 模式）：答完直接接着听，下一句不用再喊唤醒词
-                    if (!startListening(cc, true)) {
-                        Log.w(TAG, "xz follow-up mic failed");
-                        startKws();
-                    }
-                } else {
-                    startKws();
-                }
+                // 下一轮待命前先把轨道建好（warm）
+                try { player.warm(c == null ? 24000 : c.ttsSampleRate()); } catch (Throwable ignored) {}
+                resumeAfterSpeak();
             }
         });
     }
@@ -714,6 +1024,18 @@ final class XiaozhiBridge {
             } else if ("tools/list".equals(method)) {
                 replyMcp(id, new JSONObject().put("tools", svc.tools.listJson()));
             } else if ("tools/call".equals(method)) {
+                // abort 和云端 LLM 派工具可能赛跑：本地快答已经办过的事，晚到的云端工具调用别再重复执行
+                // （打开应用重复无害，但「声音大一点」重复会加两次音量）
+                if (quickBusy || SystemClock.elapsedRealtime() < quickUntil) {
+                    Log.i(TAG, "xz tool call ignored (quick)");
+                    JSONObject result = new JSONObject();
+                    JSONArray content = new JSONArray();
+                    content.put(new JSONObject().put("type", "text").put("text", "已由本地直接执行，无需重复操作。"));
+                    result.put("content", content);
+                    result.put("isError", false);
+                    replyMcp(id, result);
+                    return;
+                }
                 final JSONObject params = payload.optJSONObject("params");
                 final String name = params == null ? "" : params.optString("name", "");
                 final JSONObject args = params == null ? null : params.optJSONObject("arguments");
@@ -779,7 +1101,7 @@ final class XiaozhiBridge {
 
     // ------------------------------------------------------------ 对外
 
-    /** 文字注入（调试 / 替代说话）：只在待命态可用。 */
+    /** 文字注入（调试 / 替代说话）：只在待命态可用，一问一答不续听（phone sendText 同款）。 */
     boolean sendText(String text) {
         XiaozhiClient c = client;
         if (c == null || !c.isReady()) {
@@ -792,7 +1114,9 @@ final class XiaozhiBridge {
         }
         state = S_THINKING;
         textTurn = true;
+        sessionUntil = 0L;
         stopKws();
+        beginTurn(T_STT);
         c.sendText(text);
         Log.i(TAG, "xz sendText: " + text);
         return true;
@@ -803,7 +1127,11 @@ final class XiaozhiBridge {
         int st = state;
         if (st != S_WAKING && st != S_LISTENING && st != S_THINKING && st != S_SPEAKING) return;
         Log.i(TAG, "xz interrupt: " + why + " state=" + st);
+        logTurn("打断:" + why);
         textTurn = false;
+        sessionUntil = 0;
+        quickBusy = false;
+        quickUntil = 0;
         stopListening();
         player.stop();
         XiaozhiClient c = client;
@@ -822,8 +1150,12 @@ final class XiaozhiBridge {
 
     String status() {
         XiaozhiClient c = client;
+        long now = SystemClock.elapsedRealtime();
+        long left = sessionUntil > now ? (sessionUntil - now) / 1000 : 0;
         return "state=" + stateName(state) + " enabled=" + enabled + " wake=" + wakeWord
-                + " ws=" + (c != null && c.isReady()) + " stt=" + lastStt + " reply=" + lastReply;
+                + " ws=" + (c != null && c.isReady()) + " stt=" + lastStt + " reply=" + lastReply
+                + " cont=" + ("1".equals(svc.cfg("xz_continue", "1")) ? "on" : "off")
+                + " session=" + (left > 0 ? left + "s" : "0");
     }
 
     static String stateName(int s) {

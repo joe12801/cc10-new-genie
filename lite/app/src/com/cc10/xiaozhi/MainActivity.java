@@ -42,7 +42,7 @@ public class MainActivity extends Activity {
     static final int COLOR_BUBBLE_AI = 0xFF1E2740;
 
     OrbView orb;
-    TextView stateText, hintText, userText, aiText, pillText, logText;
+    TextView stateText, hintText, userText, aiText, pillText, logText, contBtn;
     EditText input;
     Handler handler = new Handler();
     float phase;
@@ -69,6 +69,10 @@ public class MainActivity extends Activity {
             stateText.setTextColor(color);
             hintText.setText(hintFor(st));
 
+            if (contBtn != null) {
+                boolean on = svc != null && "1".equals(svc.cfg("xz_continue", "1"));
+                contBtn.setText("连续对话 " + (svc == null ? "-" : (on ? "开" : "关")));
+            }
             if (xz != null) {
                 String stt = xz.lastStt == null ? "" : xz.lastStt;
                 if (!stt.equals(lastSeenStt)) {
@@ -128,7 +132,7 @@ public class MainActivity extends Activity {
             case XiaozhiBridge.S_CONNECTING: return "正在连接小智云端…";
             case XiaozhiBridge.S_READY: return "喊「小智小智」唤醒";
             case XiaozhiBridge.S_WAKING: return "我在～ 请说";
-            case XiaozhiBridge.S_LISTENING: return "请说，我在听…（再喊一声可打断）";
+            case XiaozhiBridge.S_LISTENING: return "请说，我在听…（答完可直接接着说）";
             case XiaozhiBridge.S_THINKING: return "让我想想…（再喊一声可打断）";
             case XiaozhiBridge.S_SPEAKING: return "小智正在回答（喊「小智小智」可打断）";
             default: return "";
@@ -188,6 +192,16 @@ public class MainActivity extends Activity {
         LinearLayout tools = new LinearLayout(this);
         tools.setOrientation(LinearLayout.HORIZONTAL);
         tools.setGravity(Gravity.CENTER_VERTICAL);
+        contBtn = smallBtn("连续对话 开", new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                LiteService svc = LiteService.get();
+                if (svc == null) { toast("服务还没起来，稍等一下"); return; }
+                boolean on = "1".equals(svc.cfg("xz_continue", "1"));
+                svc.setCfg("xz_continue", on ? "0" : "1");
+                toast(on ? "已关闭连续对话（每句都要喊唤醒词）" : "已开启连续对话（答完直接接着说即可）");
+            }
+        });
+        tools.addView(contBtn);
         tools.addView(smallBtn("模拟唤醒", new View.OnClickListener() {
             @Override public void onClick(View v) {
                 LiteService svc = LiteService.get();

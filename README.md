@@ -68,17 +68,21 @@ App 内 `startMuteLoop()` 每 **120ms** 重置 genie 组为 0（genie 每次播�
 
 上面那套是「原厂天猫精灵当唤醒/ASR + 大模型」的完整版。**精简版**是另起炉灶的独立 App：
 本地 sherpa-onnx KWS 唤醒「小智小智」→ 小智云协议（OTA→WSS→Opus 双向）→ 直接对接小智云端，
-**不需要原厂 genie、不需要大模型服务器**，只保留最常用的动作（点歌/切歌、开应用、音量、报时、回桌面）。
+**不需要原厂 genie、不需要大模型服务器**，只保留最常用的动作（点歌/切歌、开应用、音量、报时、回桌面）；
+带**连续对话**（照 phone-assistant / `xiaozhi-assistant` 抄的 90s 会话 + 自动续听）、**本地零模型快答**（freefall 思路）、
+**warm 低延迟播报**、**开机自启**。
 不装 `com.cc10.assistant` 也能单独跑，对 1GB 内存的 CC10 更轻（APK ~29.7MB，Opus 同样走原生 `libopus.so`）。
 
 ```
 lite/
   app/src/com/cc10/xiaozhi/
-    LiteService.java      前台服务：生命周期、应用解析/打开、音量(STREAM_ALARM)、调试入口、状态行
-    XiaozhiBridge.java    状态机：唤醒→暂停音乐→听音→上行→等回复→TTS→回 KWS（MCP 工具调用）
+    LiteService.java      前台服务：生命周期、应用解析/打开、音量(STREAM_ALARM)、快答 TTS 缓存/播放、调试入口、状态行
+    XiaozhiBridge.java    状态机：唤醒→暂停音乐→听音→上行→等回复→TTS→续听/回 KWS（会话截止、MCP 工具调用、六钟计时）
+    LiteQuick.java        本地零模型快答白名单解析（音乐/音量/开应用/回桌面/报时）+ 固定文案
     LiteTools.java        7 个 MCP 工具：music_play / music_control / app_open / app_list / volume / time_now / home
     LiteMusic.java        Meow Music (/stream_pcm) 点歌，MediaPlayer STREAM_ALARM，支持 pause/resume/stop
-    MainActivity.java     深色状态页 + 打字发送
+    MainActivity.java     深色状态页 + 打字发送 + 「连续对话 开/关」开关
+    BootReceiver.java     开机自启（BOOT_COMPLETED / QUICKBOOT_POWERON）+ 确保无线 adb 5555
     OpusCodec/WsClient/XiaozhiClient/OtaClient/XzRecorder/XzPlayer/Kws/KwsModel/WakeWords  复用完整版底层（只改 package）
   app/jni/xzopus.c        JNI 包装（符号改为 Java_com_cc10_xiaozhi_OpusCodec_*）
   app/build.sh            打包脚本（javac→d8→aapt2→zip→zipalign→apksigner，产物 build/lite.apk）
@@ -95,18 +99,40 @@ lite/
 - **放歌时唤醒防回环**：唤醒若音乐在播 → 先 `pause()`（prepare 中也算）；10s/30s 无人声超时自动 `resume()`；
   真识别到话则保持暂停；TTS 后若音乐仍在播（`musicBusy`）**不做 follow-up 续听**，直接回 KWS 待命，
   否则麦克风全是歌声 → 云端反复识别「嗯。」死循环。
-- **连续对话默认关闭**（`xz_continue` 默认 `0`，设 `1` 才开）：开着时播报尾音/环境音被云端识别成「嗯。」会自说自话停不下来（12-17 18:49 实测）。
+- **多轮连续对话（照 phone-assistant / `xiaozhi-assistant` 抄）**：默认开启（`xz_continue` 默认 `1`，设 `0` 关，界面顶部有开关）。
+  唤醒/说话把 `sessionUntil` 推到 `now+90s`；每轮播完 `resumeAfterSpeak()`：连续对话且 `now<sessionUntil` 且没在放歌 →
+  等 `400ms` 自动续听（`startListening(cc, true)`），否则回 KWS 待命。续听/听音 10s 没人说话 → `sessionUntil=0` 回待命；
+  只有语气词/噪音的 stt 也直接清会话回待命；打字发送（`sendText`）是 `sessionUntil=0` 一问一答不续听。
+  放歌时（`musicBusy`）不做续听。注：续听开着时附近电视/人声也会被云端当成人话接（和 phone 版一样），嫌吵把开关关掉即可。
+- **本地零模型快答（freefall 思路）**：`LiteQuick.parse` 白名单（音乐 暂停/继续/停止、音量 大/小/静音/取消/调到N、
+  回桌面、打开某应用、报时/日期/星期）一旦 stt 命中且本地办得了（`canQuick`）→ `runQuick`：`abort("quick")` 掐掉云端这一轮，
+  本地直接执行 + 局域网 TTS（`tts_url` 默认 `http://192.168.2.221:5050/tts`，`zh-CN-XiaoxiaoNeural`）缓存 mp3 用 `MediaPlayer(STREAM_ALARM)` 念出，
+  念完走 `resumeAfterSpeak()`（或回待命）。abort 后云端晚到的 `tts/start|stop|audio|reply|tools/call` 在 `quickBusy/quickUntil(1.5s)`
+  窗口内一律丢弃，工具调用回「已由本地直接执行，无需重复操作。」不重复执行（防「声音大一点」被云端再调一次 volume）。
+  固定文案开机 1.5s 后后台预合成进 `cache/ttscache`，命中后念出只要百毫秒级。报时/日期故意不本地快答（现场合成 ~5s，云端 `time_now` 首音 ~1.9s）。
+  唤醒时 `wakeFlow` 已先暂停音乐，所以「暂停播放」本地确认、「继续播放」`music.resume()` 直接接上。
+- **warm 预热 + 低延迟播放**：`XzPlayer.warm(sampleRate)` 在 `onReady` / 每轮 TTS 后先把 `AudioTrack` 建好（只建不播），
+  云端 `tts/start` 一到直接写首帧；API 26+ 申请 `PERFORMANCE_MODE_LOW_LATENCY`，不支持退回普通模式；`finish()` 按 `playbackHeadPosition` 放完尾音。
+- **六钟打点**：每轮打一行 `xz latency turn#N 唤醒→开麦=… 开麦→识别=… 识别→首句=… 识别→起播=… 识别→首音=… 起播→首音=… 首音→念完=… 唤醒→首音=… | why`，
+  同时存进 `status()` 的 `lastLatency`，用来对比快答/云端/续听各段耗时。
+- **开机自启**：`BootReceiver` 监听 `BOOT_COMPLETED` + `QUICKBOOT_POWERON`，收到后 `su` 确保 `persist.adb.tcp.port/service.adb.tcp.port = 5555`
+  并重启 adbd，再 `startForegroundService(LiteService)`；日志 `lite boot: onReceive <action>` / `lite boot: start service ok`。
 - **播报中可打断**：TTS 期间同时跑 KWS，再喊一声「小智小智」→ `barge-in wake` 立刻停播、`abort` 旧轮次、重新开麦听（10s 无人声超时回待命）。
 - **语气词过滤**：只有语气词/噪音的 stt（嗯/哦/啊/嗯嗯…长度≤3）直接丢弃 `abort("noise")` 回待命，不触发 LLM 闲聊。
-- **界面**（`MainActivity`，手机 App 风格）：沉浸全屏 + 按状态变色的呼吸球（待命蓝/唤醒青/听绿/思考黄/说话紫）+ 你/小智对话气泡 + 能力标签 + 底部输入栏；点球=模拟唤醒。
+- **界面**（`MainActivity`，手机 App 风格）：沉浸全屏 + 按状态变色的呼吸球（待命蓝/唤醒青/听绿/思考黄/说话紫）+ 你/小智对话气泡 + 能力标签 + 底部输入栏；点球=模拟唤醒；顶部「连续对话 开/关」按钮。
 - 应用解析：`LiteService.APP_ALIAS` 别名表 + `CATEGORY_LAUNCHER/LEANBACK_LAUNCHER` 动态列表模糊匹配，
   过滤 `com.alibaba*/com.aliyun*/com.ailabs*/com.aligenie*`；别名命中时播报用别名原文（如「红果短剧」）。
 - 调试入口（`am start-foreground-service -n com.cc10.xiaozhi/.LiteService …`）：
-  `--es xz_text "…"` 打字直达云端、`--ez xz_wake_now true` 模拟唤醒、`--ez xz_status true` 状态行、
-  `--es xz_audio_file <16k s16le pcm>` 文件当麦克风上行、`--es xz_kws_file <wav>` 离线测唤醒、`--es xz_play_wav <wav>` 从喇叭放（测放歌中唤醒）。
+  `--es xz_text "…"` 打字直达云端、`--ez xz_wake_now true` 模拟唤醒、`--ez xz_status true` 状态行（含 `cont=on/off session=Ns`）、
+  `--es xz_audio_file <16k s16le pcm>` 文件当麦克风上行（要求待命态）、`--es xz_kws_file <wav>` 离线测唤醒、`--es xz_play_wav <wav>` 从喇叭放（测放歌中唤醒/续听轮说话）。
 - 构建环境（本机 `E:/cc10-build`）：JDK17、`bt/android-10`（d8/aapt2/zipalign/apksigner）、平台 android-8.1.0、sherpa-onnx jar+so、zig 0.13.0 交叉编 `libxzopus.so`。
-- 实测（CC10 USB `YDVGFMI7Q44PTK9P`，包 29.68MB）：打字/语音「现在几点了」「我想听周杰伦的晴天」「来一首稻香」「暂停/继续/停止播放」
-  「打开设置/红果短剧/回到桌面」「音量调到30/声音大一点/静音/取消静音」全部命中；放歌中喇叭播「小智小智」→ `kws hit → wake: music paused ok=true → listen start → 10s timeout → music resumed → standby, music=playing`。
+- 实测（CC10 `192.168.2.230:5555`，包 29.7MB，12-17）：
+  - 连续对话：`xz_audio_file q_open.pcm`（打开设置）→ 本地 `open(设置)` → `quick done 1666ms` → `follow-up in 400ms (session left 88s)` → `listen start follow-up` → 10s 无人 → `listen timeout follow=true | 续听沉默` → 回 KWS（`session=0`）。
+  - 真机两轮：`xz_wake_now` + 喇叭 `q_time.wav`（现在几点了，走云端 `time_now`，`唤醒→首音=5478ms`）→ 400ms 续听 → `q_open.wav`（打开设置，本地快答 `识别→首句=375ms`）→ 续听。
+  - 快答防重复：`声音大一点` → 本地 `volume(up)` 一次，`STREAM_ALARM 30→40`（仅 +10），云端晚到的 `tools/call` 被回「已由本地直接执行…」。
+  - 放歌快答：`播放晴天` → 唤醒（`wake: music paused ok=true`）→ 喇叭 `q_resume.wav`（继续播放）→ `xz quick: 继续播放。 -> music(resume)`、`quick done 1869ms spoken=true`、`no follow-up: music playing`、`music=playing: 晴天`；
+    `q_pause.wav`（暂停播放）→ `music(pause)` 本地确认 + 续听。
+  - 开机自启：`dumpsys package com.cc10.xiaozhi` 已列出 `BOOT_COMPLETED` + `QUICKBOOT_POWERON`、`RECEIVE_BOOT_COMPLETED: granted=true`（BootReceiver 已编译进包，待真机重启复验）。
 
 ## 目录
 
