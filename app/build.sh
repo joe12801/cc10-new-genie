@@ -2,7 +2,7 @@
 # 构建 CC10 助手 APK（在 E:/cc10-build/app 下执行；scripts/deploy.sh 会把源码同步过去）
 # 依赖：jdk-17、bt/android-10（d8/aapt2/zipalign/apksigner）、plat/android-8.1.0/android.jar、
 #       sherpa-lib（classes.jar + jni/armeabi-v7a/*.so）、kotlin-stdlib.jar、annotations.jar、
-#       libs/concentus-1.0.2.jar（纯 Java Opus）、models/kws（int8 KWS 模型）
+#       libs/xzopus/libxzopus.so + libs/sys_libopus.so（原生 Opus JNI，见 app/jni/xzopus.c）、models/kws（int8 KWS 模型）
 set -e
 cd /e/cc10-build/app
 export JAVA_HOME="E:/cc10-build/jdk-17.0.21.1+2"
@@ -12,8 +12,9 @@ AJ="E:/cc10-build/plat/android-8.1.0/android.jar"
 SHERPA="E:/cc10-build/sherpa-lib/classes.jar"
 KOTLIN="E:/cc10-build/kotlin-stdlib.jar"
 ANNOT="E:/cc10-build/annotations.jar"
-OPUS="E:/cc10-build/libs/concentus-1.0.2.jar"
-CP="$AJ;$SHERPA;$KOTLIN;$ANNOT;$OPUS"
+CP="$AJ;$SHERPA;$KOTLIN;$ANNOT"
+XZOPUS="E:/cc10-build/libs/xzopus/libxzopus.so"
+SYSOPUS="E:/cc10-build/libs/sys_libopus.so"
 
 rm -rf build assets
 mkdir -p build/classes build/dex assets/kws
@@ -28,19 +29,24 @@ echo "[1] javac"
 "$JAVA_HOME/bin/javac.exe" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJ" -classpath "$CP" -d build/classes src/com/cc10/assistant/*.java
 
 echo "[2] d8"
-"$JAVA_HOME/bin/java.exe" -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --release --min-api 21 --lib "$AJ" --output build/dex $(find build/classes -name '*.class') "$SHERPA" "$KOTLIN" "$ANNOT" "$OPUS"
+"$JAVA_HOME/bin/java.exe" -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --release --min-api 21 --lib "$AJ" --output build/dex $(find build/classes -name '*.class') "$SHERPA" "$KOTLIN" "$ANNOT"
 
 echo "[3] aapt2 link"
 "$BT/aapt2.exe" link -o build/base.apk -I "$AJ" --manifest AndroidManifest.xml -A assets --auto-add-overlay
 
 echo "[4] add dex + native libs"
 python -c "
-import zipfile, glob, os
+import zipfile, glob, os, sys
+for p in ('$XZOPUS', '$SYSOPUS'):
+    if not os.path.exists(p):
+        sys.exit('missing native lib: ' + p)
 z = zipfile.ZipFile('build/base.apk', 'a')
 for d in sorted(glob.glob('build/dex/classes*.dex')):
     z.write(d, os.path.basename(d))
 for so in glob.glob('E:/cc10-build/sherpa-lib/jni/armeabi-v7a/*.so'):
     z.write(so, 'lib/armeabi-v7a/' + os.path.basename(so))
+z.write('$XZOPUS', 'lib/armeabi-v7a/libxzopus.so')
+z.write('$SYSOPUS', 'lib/armeabi-v7a/libopus.so')
 z.close()
 print('dex + libs added')
 "

@@ -309,6 +309,11 @@ final class XiaozhiBridge {
         if (k != null) k.stop();
     }
 
+    /** 调试入口：不等真实唤醒词命中，直接模拟一次唤醒（验证 唤醒→开麦→上行→识别 链路）。 */
+    void debugWake() {
+        onKwsHit(wakeWord);
+    }
+
     private void onKwsHit(String kw) {
         long now = SystemClock.elapsedRealtime();
         if (now - lastWakeAt < 1500) return;

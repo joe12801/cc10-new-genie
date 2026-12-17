@@ -10,6 +10,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <!-- 查前台 App 用，替代不可靠的 su dumpsys；需 appops 授权一次 -->
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"/>
+    <!-- Opus 编解码已改走原生 libopus（lib/armeabi-v7a/libxzopus.so + libopus.so），不再用纯 Java 的
+         concentus，也就不需要 vmSafeMode 来绕开本机 Android 8.1 ART JIT 对 concentus 的错编。 -->
     <application android:label="CC10助手" android:allowBackup="true" android:debuggable="true"
         android:extractNativeLibs="true">
         <activity android:name=".MainActivity" android:exported="true">

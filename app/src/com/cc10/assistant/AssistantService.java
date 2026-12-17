@@ -991,6 +991,10 @@ public class AssistantService extends Service {
         if (i != null && i.hasExtra("xz_status")) {
             Log.i(TAG, "xz status: " + (xz == null ? "null" : xz.status()));
         }
+        if (i != null && i.hasExtra("xz_wake_now")) {
+            Log.i(TAG, "xz wake injected");
+            if (xz != null) xz.debugWake();
+        }
         if (i != null && i.hasExtra("xz_mic_test")) {
             // 不依赖云端连接，单独把本地唤醒跑 12 秒：看日志里的 xz kws level 判断麦克风有没有被占用
             new Thread(new Runnable() { public void run() {
@@ -1004,6 +1008,75 @@ public class AssistantService extends Service {
                 k.stop();
                 Log.i(TAG, "xz mic test end");
             }}, "xz-mic-test").start();
+        }
+        if (i != null && i.hasExtra("xz_mic_dump")) {
+            // 录 2 秒 16k PCM 存到 files/xz_mic.pcm，并在本机用同一个编码器跑一遍，定位编码器断言
+            new Thread(new Runnable() { public void run() {
+                try {
+                    XzRecorder r = new XzRecorder();
+                    boolean ok = r.start();
+                    Log.i(TAG, "xz dump start ok=" + ok);
+                    if (!ok) return;
+                    java.io.FileOutputStream out = new java.io.FileOutputStream(
+                            new java.io.File(getFilesDir(), "xz_mic.pcm"));
+                    OpusCodec codec = new OpusCodec();
+                    short[] frame = new short[OpusCodec.FRAME_SAMPLES];
+                    int encFails = 0, encOk = 0;
+                    long encNs = 0, encMaxNs = 0;
+                    for (int f = 0; f < 150; f++) {
+                        int n = r.readFrame(frame);
+                        if (n <= 0) { Log.w(TAG, "xz dump read " + n + " at frame " + f); continue; }
+                        int peak = 0, mn = 0, mx = 0;
+                        long sum = 0;
+                        for (int k = 0; k < n; k++) {
+                            int v = frame[k];
+                            int a = Math.abs(v);
+                            if (a > peak) peak = a;
+                            if (v < mn) mn = v;
+                            if (v > mx) mx = v;
+                            sum += v;
+                        }
+                        if (f < 12 || peak > 8000) Log.i(TAG, "xz dump f=" + f + " n=" + n
+                                + " peak=" + peak + " min=" + mn + " max=" + mx + " mean=" + (sum / n));
+                        byte[] raw = new byte[n * 2];
+                        for (int k = 0; k < n; k++) {
+                            raw[k * 2] = (byte) (frame[k] & 0xFF);
+                            raw[k * 2 + 1] = (byte) ((frame[k] >> 8) & 0xFF);
+                        }
+                        out.write(raw);
+                        try {
+                            long ts = System.nanoTime();
+                            codec.encode(frame);
+                            long dt = System.nanoTime() - ts;
+                            encNs += dt;
+                            if (dt > encMaxNs) encMaxNs = dt;
+                            encOk++;
+                        } catch (Throwable t) {
+                            encFails++;
+                            StackTraceElement[] st = t.getStackTrace();
+                            String where = st.length > 1 ? (st[0].getClassName() + "." + st[0].getMethodName()
+                                    + ":" + st[0].getLineNumber() + " <- " + st[1].getClassName() + "." + st[1].getMethodName() + ":" + st[1].getLineNumber()) : "";
+                            Log.w(TAG, "xz dump encode FAIL f=" + f + " peak=" + peak + " -> " + t + " @ " + where);
+                        }
+                    }
+                    out.close();
+                    r.stop();
+                    // 再验证：全新编码器单独编一帧全零，看是不是 ART 上必然失败
+                    try {
+                        OpusCodec z = new OpusCodec();
+                        byte[] outZ = new byte[1275];
+                        int nz = z.encode(new short[320]) == null ? -1 : 1;
+                        Log.i(TAG, "xz dump zero-frame encode ok=" + nz);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "xz dump zero-frame encode FAIL " + t + " @ " + (t.getStackTrace().length > 1 ? t.getStackTrace()[1] : null));
+                    }
+                    Log.i(TAG, "xz dump end encOk=" + encOk + " encFails=" + encFails
+                            + " avgMs=" + (encOk > 0 ? (encNs / encOk) / 1000000.0 : -1)
+                            + " maxMs=" + encMaxNs / 1000000.0);
+                } catch (Throwable t) {
+                    Log.w(TAG, "xz dump err: " + t);
+                }
+            }}, "xz-mic-dump").start();
         }
         return START_STICKY;
     }
