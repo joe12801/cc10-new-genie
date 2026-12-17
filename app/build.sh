@@ -1,26 +1,58 @@
 #!/usr/bin/env bash
+# 构建 CC10 助手 APK（在 E:/cc10-build/app 下执行；scripts/deploy.sh 会把源码同步过去）
+# 依赖：jdk-17、bt/android-10（d8/aapt2/zipalign/apksigner）、plat/android-8.1.0/android.jar、
+#       sherpa-lib（classes.jar + jni/armeabi-v7a/*.so）、kotlin-stdlib.jar、annotations.jar、
+#       libs/concentus-1.0.2.jar（纯 Java Opus）、models/kws（int8 KWS 模型）
 set -e
 cd /e/cc10-build/app
 export JAVA_HOME="E:/cc10-build/jdk-17.0.21.1+2"
 export PATH="$JAVA_HOME/bin:$PATH"
 BT="E:/cc10-build/bt/android-10"
 AJ="E:/cc10-build/plat/android-8.1.0/android.jar"
-rm -rf build
-mkdir -p build/classes build/dex
+SHERPA="E:/cc10-build/sherpa-lib/classes.jar"
+KOTLIN="E:/cc10-build/kotlin-stdlib.jar"
+ANNOT="E:/cc10-build/annotations.jar"
+OPUS="E:/cc10-build/libs/concentus-1.0.2.jar"
+CP="$AJ;$SHERPA;$KOTLIN;$ANNOT;$OPUS"
+
+rm -rf build assets
+mkdir -p build/classes build/dex assets/kws
+
+# KWS 模型打进 assets 兜底（设备 files/models/kws 已有就直接用）
+cp E:/cc10-build/models/kws/encoder-*.int8.onnx assets/kws/encoder.onnx
+cp E:/cc10-build/models/kws/decoder-*.int8.onnx assets/kws/decoder.onnx
+cp E:/cc10-build/models/kws/joiner-*.int8.onnx assets/kws/joiner.onnx
+cp E:/cc10-build/models/kws/tokens.txt assets/kws/tokens.txt
+
 echo "[1] javac"
-"$JAVA_HOME/bin/javac.exe" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJ" -classpath "$AJ" -d build/classes src/com/cc10/assistant/*.java
+"$JAVA_HOME/bin/javac.exe" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJ" -classpath "$CP" -d build/classes src/com/cc10/assistant/*.java
+
 echo "[2] d8"
-"$JAVA_HOME/bin/java.exe" -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --release --lib "$AJ" --output build/dex $(find build/classes -name '*.class')
+"$JAVA_HOME/bin/java.exe" -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --release --min-api 21 --lib "$AJ" --output build/dex $(find build/classes -name '*.class') "$SHERPA" "$KOTLIN" "$ANNOT" "$OPUS"
+
 echo "[3] aapt2 link"
-"$BT/aapt2.exe" link -o build/base.apk -I "$AJ" --manifest AndroidManifest.xml --auto-add-overlay
-echo "[4] add dex"
-python -c "import zipfile; z=zipfile.ZipFile('build/base.apk','a'); z.write('build/dex/classes.dex','classes.dex'); z.close(); print('dex added')"
+"$BT/aapt2.exe" link -o build/base.apk -I "$AJ" --manifest AndroidManifest.xml -A assets --auto-add-overlay
+
+echo "[4] add dex + native libs"
+python -c "
+import zipfile, glob, os
+z = zipfile.ZipFile('build/base.apk', 'a')
+for d in sorted(glob.glob('build/dex/classes*.dex')):
+    z.write(d, os.path.basename(d))
+for so in glob.glob('E:/cc10-build/sherpa-lib/jni/armeabi-v7a/*.so'):
+    z.write(so, 'lib/armeabi-v7a/' + os.path.basename(so))
+z.close()
+print('dex + libs added')
+"
+
 echo "[5] zipalign"
-"$BT/zipalign.exe" -f 4 build/base.apk build/aligned.apk
+"$BT/zipalign.exe" -f -p 4 build/base.apk build/aligned.apk
+
 echo "[6] keystore"
 if [ ! -f debug.keystore ]; then
 "$JAVA_HOME/bin/keytool.exe" -genkeypair -keystore debug.keystore -alias debug -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=CC10,O=CC10,C=CN"
 fi
+
 echo "[7] sign"
 "$JAVA_HOME/bin/java.exe" -jar "$BT/lib/apksigner.jar" sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android --out build/assistant.apk build/aligned.apk
 echo "DONE"

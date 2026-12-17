@@ -22,6 +22,8 @@ public class AssistantService extends Service {
     MediaPlayer mp;
     MusicPlayer music;
     LiveTv live;
+    /** 小智语音桥：本地 sherpa 唤醒 + 小智云协议（可为 null，初始化失败不影响旧功能） */
+    volatile XiaozhiBridge xz;
     /** 供 TvActivity 复用的单例引用（界面与语音共用同一份频道列表） */
     static volatile LiveTv liveRef;
     android.media.SoundPool wakePool;
@@ -87,6 +89,12 @@ public class AssistantService extends Service {
         startLogcatReader();
         startMuteLoop();
         startHomeGuard();
+        try {
+            xz = new XiaozhiBridge(this);
+            xz.start();
+        } catch (Throwable e) {
+            Log.e(TAG, "xz init failed", e);
+        }
         /*
          * 不再启动音量键监听。
          *
@@ -952,6 +960,7 @@ public class AssistantService extends Service {
                 new Thread(new Runnable() { public void run() { lv.load(); } }).start();
             }
             Log.i(TAG, "config reloaded");
+            if (xz != null) xz.onConfigChanged();
         } catch (Exception e) { Log.e(TAG, "reload", e); }
     }
 
@@ -963,6 +972,38 @@ public class AssistantService extends Service {
             final String t = i.getStringExtra("text");
             // 与 logcat 语音路径保持一致：统一走 handle()，否则点歌/控制/重置会失效
             if (t != null && t.trim().length() > 0) handle(t.trim());
+        }
+        // ---- 小智调试入口（adb am start-foreground-service ... --es xz_text 你好）----
+        if (i != null && i.hasExtra("xz_kws_file")) {
+            final String p = i.getStringExtra("xz_kws_file");
+            new Thread(new Runnable() { public void run() {
+                String r = Kws.detectFile(AssistantService.this, p, cfg("xz_wake", WakeWords.DEFAULT));
+                Log.i(TAG, "xz kws file result: " + r);
+            }}, "xz-kws-test").start();
+        }
+        if (i != null && i.hasExtra("xz_text")) {
+            final String t = i.getStringExtra("xz_text");
+            new Thread(new Runnable() { public void run() {
+                boolean ok = xz != null && xz.sendText(t);
+                Log.i(TAG, "xz text injected ok=" + ok + " (" + t + ")");
+            }}).start();
+        }
+        if (i != null && i.hasExtra("xz_status")) {
+            Log.i(TAG, "xz status: " + (xz == null ? "null" : xz.status()));
+        }
+        if (i != null && i.hasExtra("xz_mic_test")) {
+            // 不依赖云端连接，单独把本地唤醒跑 12 秒：看日志里的 xz kws level 判断麦克风有没有被占用
+            new Thread(new Runnable() { public void run() {
+                Log.i(TAG, "xz mic test start");
+                Kws k = new Kws(AssistantService.this, new Kws.Callback() {
+                    public void onKeyword(String kw) { Log.i(TAG, "xz mic test hit: " + kw); }
+                });
+                boolean ok = k.start(cfg("xz_wake", WakeWords.DEFAULT));
+                Log.i(TAG, "xz mic test kws started=" + ok);
+                try { Thread.sleep(12000); } catch (Exception ignored) {}
+                k.stop();
+                Log.i(TAG, "xz mic test end");
+            }}, "xz-mic-test").start();
         }
         return START_STICKY;
     }
@@ -1482,6 +1523,7 @@ public class AssistantService extends Service {
           try {
             try {
                 reloadConfigIfChanged();
+                if (xz != null) xz.interrupt("local-cmd");
                 Log.i(TAG, "query: " + text);
                 lastQuery = text;
                 lastQueryAt = System.currentTimeMillis();
@@ -5088,6 +5130,8 @@ public class AssistantService extends Service {
 
     void speak(String text) throws Exception {
         if (text == null || text.trim().length() == 0) return;
+        // 本地要开口了：把小智云端正在进行的对话/播报掐掉，免得两边叠在一起
+        if (xz != null) xz.interrupt("local-tts");
         String base = cfg("tts_url", "http://192.168.2.221:5050/tts");
         String voice = cfg("tts_voice", "zh-CN-XiaoxiaoNeural");
         // 固定话术缓存：同一句 + 同一音色只合成一次
@@ -5184,5 +5228,7 @@ public class AssistantService extends Service {
     }
 
     public IBinder onBind(Intent i) { return null; }
-    public void onDestroy() { if (mp != null) mp.release(); if (music != null) music.release(); exec.shutdown(); super.onDestroy(); }
+    public void onDestroy() {
+        try { if (xz != null) { xz.shutdown(); xz = null; } } catch (Throwable ignored) {}
+        if (mp != null) mp.release(); if (music != null) music.release(); exec.shutdown(); super.onDestroy(); }
 }
