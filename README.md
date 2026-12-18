@@ -67,11 +67,12 @@ App 内 `startMuteLoop()` 每 **120ms** 重置 genie 组为 0（genie 每次播�
 ## 精简版 `lite/`（包名 `com.cc10.xiaozhi`，独立的小智 App）
 
 上面那套是「原厂天猫精灵当唤醒/ASR + 大模型」的完整版。**精简版**是另起炉灶的独立 App：
-本地 sherpa-onnx KWS 唤醒「小智小智」→ 小智云协议（OTA→WSS→Opus 双向）→ 直接对接小智云端，
+默认 **Porcupine 英文唤醒「Hey Google」**（Android 版补丁库 + AAR 自带 Android ppn；可用 `xz_wake_engine=sherpa` 一键回退旧的 sherpa-onnx 中文 KWS「小智小智」）
+→ 小智云协议（OTA→WSS→Opus 双向）→ 直接对接小智云端，
 **不需要原厂 genie、不需要大模型服务器**，保留最常用的动作（点歌/歌单/我喜欢的/最近播放/切歌、开应用、音量、报时、回桌面）；
 带**连续对话**（照 phone-assistant / `xiaozhi-assistant` 抄的 90s 会话 + 自动续听）、**本地零模型快答**（freefall 思路）、
 **warm 低延迟播报**、**开机自启**、**悬浮球 + 悬浮对话面板**（照 phone-assistant 的 AssistantOverlay 移植）、**联网搜索**（Tavily，本地工具）。
-不装 `com.cc10.assistant` 也能单独跑，对 1GB 内存的 CC10 更轻（APK ~29.7MB，Opus 同样走原生 `libopus.so`）。
+不装 `com.cc10.assistant` 也能单独跑，对 1GB 内存的 CC10 更轻（APK ~30.9MB，Opus 同样走原生 `libopus.so`）。
 
 ```
 lite/
@@ -85,6 +86,8 @@ lite/
     MainActivity.java     深色状态页 + 打字发送 + 「连续对话 开/关」「悬浮球 开/关」开关
     BootReceiver.java     开机自启（BOOT_COMPLETED / QUICKBOOT_POWERON）+ 确保无线 adb 5555
     OpusCodec/WsClient/XiaozhiClient/OtaClient/XzRecorder/XzPlayer/Kws/KwsModel/WakeWords  复用完整版底层（只改 package）
+    PvWake.java           Porcupine 唤醒封装：nativeLibraryDir 加载补丁库、解包 assets/pv、init/process/delete
+  app/src/ai/picovoice/porcupine/PvBridge.java  把 package-private 的 PorcupineNative 暴露给 PvWake 的最小桥
   app/jni/xzopus.c        JNI 包装（符号改为 Java_com_cc10_xiaozhi_OpusCodec_*）
   app/build.sh            打包脚本（javac→d8→aapt2→zip→zipalign→apksigner，产物 build/lite.apk）
   scripts/deploy.sh       同步源码→构建→push→安装(-g)→force-stop→启动 LiteService→装 service.d 自启脚本
@@ -93,6 +96,18 @@ lite/
 ```
 
 要点：
+- **唤醒引擎默认 Porcupine（英文「Hey Google」）**：取 Maven `ai.picovoice:porcupine-android:2.2.1` 的 armeabi-v7a 库，
+  照 `wakeup-free` 思路打 1 处 2 字节补丁绕过激活（`0x9AE8: beq -> b`，已实测 `INIT_OK`），
+  用 AAR 自带的 Android 版内置英文 ppn（16 个：alexa/americano/blueberry/bumblebee/computer/grapefruit/grasshopper/
+  hey_barista/hey_google/hey_siri/jarvis/ok_google/pico_clock/picovoice/porcupine/terminator；在设备上逐个 `INIT_OK`），
+  当前用 `hey_google.ppn`。模型与 ppn 打进 `assets/pv/`（解包到 `files/models/pv/`，按 APK `lastUpdateTime` 判断刷新），
+  原生库打进 `lib/armeabi-v7a/libpv_porcupine.so`。帧长 512（32ms），`xz kws ready` 日志带 `engine=porcupine`。
+  ppn 平台绑定：树莓派版 `hi-ada` 等不能给 Android 库用（会报 keyword file incorrect format）。
+  切换引擎：`adb shell am start-foreground-service -n com.cc10.xiaozhi/.LiteService --es xz_wake_engine sherpa|porcupine`（重启服务生效）；
+  灵敏度：`--es xz_pv_sens 0.5`（0~1）。`xz_kws_file` 离线 wav 自检两种引擎都支持。
+  2026-12-18 真机实测（CC10，同一份 APK）：待命 CPU **54% → 7~8%**（/proc 20s 平均）、PSS **70.1MB → 34.0MB**、
+  Native Heap **24.8MB → 3.5MB**、KWS 就绪 **6011ms → 26~92ms**；三段 edge-tts「Hey Google」wav 经 `xz_kws_file` 全部命中。
+  界面/通知/悬浮面板里的提示词跟随引擎显示（`WakeWords.display`）。
 - **音乐走 `STREAM_ALARM`**：原厂精灵（若还在跑）会把 `STREAM_MUSIC/TTS` 压到 0，只有闹钟流（40~50）能出声。
 - **听音录音源用 `MIC`，别用 `VOICE_RECOGNITION`**：原厂精灵（`com.alibaba.ailabs.genie.smartapp:core`）常驻以
   `VOICE_RECOGNITION` 录 16k/4 通道，小智听音若也用该源，上行音频会被处理坏、云端把说话识别成「嗯不。」「我。」→

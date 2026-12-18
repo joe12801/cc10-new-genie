@@ -123,7 +123,7 @@ final class XiaozhiBridge {
 
     synchronized void start() {
         enabled = !"0".equals(svc.cfg("xz_enable", "1"));
-        wakeWord = svc.cfg("xz_wake", WakeWords.DEFAULT);
+        wakeWord = WakeWords.display(ctx, svc.cfg("xz_wake", WakeWords.DEFAULT));
         if (!enabled) {
             Log.i(TAG, "xz disabled (xz_enable=0)");
             return;

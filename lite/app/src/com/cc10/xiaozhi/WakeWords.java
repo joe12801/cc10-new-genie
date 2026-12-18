@@ -1,5 +1,7 @@
 package com.cc10.xiaozhi;
 
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.util.Log;
 
 import java.io.BufferedReader;
@@ -23,6 +25,16 @@ final class WakeWords {
     static final String TAG = "CC10Assistant";
     static final String DEFAULT = "小智小智";
 
+    // ---- 引擎选择：xz_wake_engine = "porcupine"（默认）| "sherpa"（回退旧中文 KWS）----
+    static final String ENGINE_KEY = "xz_wake_engine";
+    static final String ENGINE_PORCUPINE = "porcupine";
+    static final String ENGINE_SHERPA = "sherpa";
+    /** Porcupine 引擎当前使用的内置英文唤醒词（Android AAR 自带 Android 版 ppn）。 */
+    static final String PV_WAKE = "Hey Google";
+    static final String PV_PPN = "hey_google.ppn";
+    /** 灵敏度 0.0~1.0（xz_pv_sens 可调；越大越灵敏、误唤醒也越多）。 */
+    static final float PV_SENS_DEFAULT = 0.5f;
+
     /** 预置词，均已核对设备 tokens.txt 里每个 token 存在 */
     static final String[][] PRESETS = {
             {"小智小智", "x iǎo zh ì x iǎo zh ì"},
@@ -36,6 +48,33 @@ final class WakeWords {
     };
 
     private WakeWords() {}
+
+    static boolean isPorcupine(Context ctx) {
+        try {
+            SharedPreferences sp = ctx.getSharedPreferences("xz", Context.MODE_PRIVATE);
+            String e = sp.getString(ENGINE_KEY, ENGINE_PORCUPINE);
+            return !ENGINE_SHERPA.equalsIgnoreCase(e == null ? "" : e.trim());
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    static float pvSensitivity(Context ctx) {
+        try {
+            SharedPreferences sp = ctx.getSharedPreferences("xz", Context.MODE_PRIVATE);
+            String s = sp.getString("xz_pv_sens", "");
+            if (s != null && s.trim().length() > 0) {
+                float v = Float.parseFloat(s.trim());
+                if (v > 0.0f && v < 1.0f) return v;
+            }
+        } catch (Exception ignored) {}
+        return PV_SENS_DEFAULT;
+    }
+
+    /** 界面上显示的唤醒词：Porcupine 引擎固定 Hey Google；sherpa 用配置里的中文词。 */
+    static String display(Context ctx, String cfgWord) {
+        return isPorcupine(ctx) ? PV_WAKE : labelOf(cfgWord);
+    }
 
     static String pinyinOf(String word) {
         String w = word == null ? "" : word.trim();

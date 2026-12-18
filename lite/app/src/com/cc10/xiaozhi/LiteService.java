@@ -182,6 +182,18 @@ public class LiteService extends Service {
         if (i.hasExtra("xz_wake_now")) {
             if (xz != null) xz.debugWake();
         }
+        if (i.hasExtra("xz_wake_engine")) {
+            String e = i.getStringExtra("xz_wake_engine");
+            String v = "sherpa".equalsIgnoreCase(e == null ? "" : e.trim())
+                    ? WakeWords.ENGINE_SHERPA : WakeWords.ENGINE_PORCUPINE;
+            setCfg(WakeWords.ENGINE_KEY, v);
+            Log.i(TAG, "lite debug wake_engine=" + v + " (restart service to take effect)");
+        }
+        if (i.hasExtra("xz_pv_sens")) {
+            String s = i.getStringExtra("xz_pv_sens");
+            if (s != null) setCfg("xz_pv_sens", s.trim());
+            Log.i(TAG, "lite debug pv_sens=" + cfg("xz_pv_sens", ""));
+        }
         if (i.hasExtra("xz_status")) {
             Log.i(TAG, "lite status: " + (xz == null ? "xz=null" : xz.status())
                     + " music=" + (music == null ? "null" : music.stateText())
@@ -276,7 +288,7 @@ public class LiteService extends Service {
     // ------------------------------------------------------------ 通知 / 唤醒音
 
     private Notification buildNotification() {
-        String text = "正在待命：喊「" + cfg("xz_wake", WakeWords.DEFAULT) + "」";
+        String text = "正在待命：喊「" + WakeWords.display(this, cfg("xz_wake", WakeWords.DEFAULT)) + "」";
         Notification.Builder b;
         if (Build.VERSION.SDK_INT >= 26) {
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);

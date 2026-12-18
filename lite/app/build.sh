@@ -15,9 +15,12 @@ ANNOT="E:/cc10-build/annotations.jar"
 CP="$AJ;$SHERPA;$KOTLIN;$ANNOT"
 XZOPUS="E:/cc10-build/libs/xzopus-lite/libxzopus.so"
 SYSOPUS="E:/cc10-build/libs/sys_libopus.so"
+# Porcupine 唤醒（Android 版 + 激活绕过补丁库 + Android 版 ppn/模型，见 wakeup-free）
+PV="E:/cc10-build/pv"
+PVCLS="$PV/porcupine-classes.jar"
 
 rm -rf build assets
-mkdir -p build/classes build/dex assets/kws
+mkdir -p build/classes build/dex assets/kws assets/pv
 
 # KWS 模型 + 唤醒提示音打进 assets（首次启动拷到 files/ 兜底）
 cp E:/cc10-build/models/kws/encoder-*.int8.onnx assets/kws/encoder.onnx
@@ -25,12 +28,15 @@ cp E:/cc10-build/models/kws/decoder-*.int8.onnx assets/kws/decoder.onnx
 cp E:/cc10-build/models/kws/joiner-*.int8.onnx assets/kws/joiner.onnx
 cp E:/cc10-build/models/kws/tokens.txt assets/kws/tokens.txt
 cp wake.wav assets/wake.wav
+# Porcupine 模型 + 内置英文唤醒词（Hey Google）
+cp "$PV/porcupine_params.pv" assets/pv/porcupine_params.pv
+cp "$PV/hey_google.ppn" assets/pv/hey_google.ppn
 
 echo "[1] javac"
-"$JAVA_HOME/bin/javac.exe" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJ" -classpath "$CP" -d build/classes src/com/cc10/xiaozhi/*.java
+"$JAVA_HOME/bin/javac.exe" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$AJ" -classpath "$CP;$PVCLS" -d build/classes src/com/cc10/xiaozhi/*.java src/ai/picovoice/porcupine/*.java
 
 echo "[2] d8"
-"$JAVA_HOME/bin/java.exe" -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --release --min-api 21 --lib "$AJ" --output build/dex $(find build/classes -name '*.class') "$SHERPA" "$KOTLIN" "$ANNOT"
+"$JAVA_HOME/bin/java.exe" -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --release --min-api 21 --lib "$AJ" --output build/dex $(find build/classes -name '*.class') "$SHERPA" "$KOTLIN" "$ANNOT" "$PVCLS"
 
 echo "[3] aapt2 link"
 "$BT/aapt2.exe" link -o build/base.apk -I "$AJ" --manifest AndroidManifest.xml -A assets --auto-add-overlay
@@ -48,6 +54,7 @@ for so in glob.glob('E:/cc10-build/sherpa-lib/jni/armeabi-v7a/*.so'):
     z.write(so, 'lib/armeabi-v7a/' + os.path.basename(so))
 z.write('$XZOPUS', 'lib/armeabi-v7a/libxzopus.so')
 z.write('$SYSOPUS', 'lib/armeabi-v7a/libopus.so')
+z.write('$PV/libpv_porcupine.so', 'lib/armeabi-v7a/libpv_porcupine.so')
 z.close()
 print('dex + libs added')
 "

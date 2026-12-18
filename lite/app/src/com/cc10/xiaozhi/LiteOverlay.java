@@ -578,11 +578,11 @@ public class LiteOverlay {
             switch (st) {
                 case XiaozhiBridge.S_OFF: line = "服务未启动"; break;
                 case XiaozhiBridge.S_CONNECTING: line = "正在连接小智云端…"; break;
-                case XiaozhiBridge.S_READY: line = "说「小智小智」叫我，或点麦克风"; break;
+                case XiaozhiBridge.S_READY: line = "说「" + WakeWords.display(ctx, svc.cfg("xz_wake", WakeWords.DEFAULT)) + "」叫我，或点麦克风"; break;
                 case XiaozhiBridge.S_WAKING: line = "我在～ 请说"; break;
                 case XiaozhiBridge.S_LISTENING: line = "在听… 说完可以直接接着说"; break;
                 case XiaozhiBridge.S_THINKING: line = "在想…"; break;
-                case XiaozhiBridge.S_SPEAKING: line = "在说… 喊「小智小智」或点按钮可打断"; break;
+                case XiaozhiBridge.S_SPEAKING: line = "在说… 喊「" + WakeWords.display(ctx, svc.cfg("xz_wake", WakeWords.DEFAULT)) + "」或点按钮可打断"; break;
                 default: line = "";
             }
             if (hint.getTag() == null || !line.equals(hint.getText().toString())) hint.setText(line);
@@ -687,7 +687,7 @@ public class LiteOverlay {
 
     private View welcome() {
         TextView tv = new TextView(ctx);
-        tv.setText("直接说「小智小智」就能叫醒我\n也可以点下面的按钮，或点 ⌨ 打字");
+        tv.setText("直接说「" + WakeWords.display(ctx, svc.cfg("xz_wake", WakeWords.DEFAULT)) + "」就能叫醒我\n也可以点下面的按钮，或点 ⌨ 打字");
         tv.setTextSize(16);
         tv.setTextColor(0xFF6E7787);
         tv.setGravity(Gravity.CENTER);

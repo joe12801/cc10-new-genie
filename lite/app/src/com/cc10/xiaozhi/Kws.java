@@ -61,8 +61,18 @@ final class Kws {
         return t != null && t.isAlive();
     }
 
-    synchronized boolean start(String wakeWord) {
+    synchronized boolean start(final String wakeWord) {
         if (isRunning()) return true;
+        if (WakeWords.isPorcupine(ctx)) {
+            running = true;
+            Thread t = new Thread(new Runnable() {
+                @Override public void run() { loopPv(wakeWord); }
+            }, "xz-kws-pv");
+            t.setDaemon(true);
+            thread = t;
+            t.start();
+            return true;
+        }
         final File dir = KwsModel.ensure(ctx);
         if (dir == null) {
             Log.w(TAG, "xz kws: model missing");
@@ -110,12 +120,16 @@ final class Kws {
     }
 
     private AudioRecord openMic(int source) {
+        return openMic(source, FRAME);
+    }
+
+    private AudioRecord openMic(int source, int frameLen) {
         int min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (min <= 0) return null;
         AudioRecord r;
         try {
             r = new AudioRecord(source, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-                    Math.max(min, FRAME * 2 * 8));
+                    Math.max(min, frameLen * 2 * 8));
         } catch (Exception e) {
             return null;
         }
@@ -235,6 +249,100 @@ final class Kws {
         }
     }
 
+    /**
+     * Porcupine 引擎主循环：帧长 512（32ms @ 16k），short[] 直接进引擎，
+     * 命中返回关键词下标（单关键词恒为 0）。日志沿用 sherpa 版格式便于对照。
+     */
+    private void loopPv(String wakeWord) {
+        AudioRecord record = null;
+        long handle = 0;
+        String hit = "";
+        final float sens = WakeWords.pvSensitivity(ctx);
+        try {
+            long t0 = System.currentTimeMillis();
+            handle = PvWake.init(ctx, WakeWords.PV_PPN, sens);
+            final int frameLen = PvWake.frameLength();
+            int src = MediaRecorder.AudioSource.MIC;
+            record = openMic(src, frameLen);
+            rec = record;
+            if (record == null) {
+                Log.w(TAG, "xz kws: mic open failed src=" + nameOf(src));
+                return;
+            }
+            Log.i(TAG, "xz kws ready in " + (System.currentTimeMillis() - t0)
+                    + "ms src=" + nameOf(src) + " engine=porcupine ppn=" + WakeWords.PV_PPN
+                    + " frame=" + frameLen + " sens=" + sens);
+
+            short[] frame = new short[frameLen];
+            int silent = 0, frames = 0, peakAll = 0;
+            while (running) {
+                int n = record.read(frame, 0, frameLen);
+                if (n <= 0) {
+                    if (!running) break;
+                    continue;
+                }
+                int peak = 0;
+                for (int i = 0; i < n; i++) {
+                    int v = Math.abs(frame[i]);
+                    if (v > peak) peak = v;
+                }
+                if (peak > peakAll) peakAll = peak;
+                frames++;
+                // 每 ~5 秒（156 帧 * 32ms）记一次电平
+                if (frames % 156 == 0) {
+                    Log.i(TAG, "xz kws level src=" + nameOf(src) + " engine=porcupine peak=" + peakAll);
+                    peakAll = 0;
+                }
+                // 连续约 3 秒整帧近零：这一路没数据（被占着 / 音源不对），换 VOICE_RECOGNITION 再试
+                if (peak < 60) {
+                    silent++;
+                    if (silent >= 95 && src == MediaRecorder.AudioSource.MIC) {
+                        Log.w(TAG, "xz kws: MIC 3s silent, switch VOICE_RECOGNITION");
+                        try { record.stop(); } catch (Exception ignored) {}
+                        try { record.release(); } catch (Exception ignored) {}
+                        src = MediaRecorder.AudioSource.VOICE_RECOGNITION;
+                        record = openMic(src, frameLen);
+                        rec = record;
+                        silent = 0;
+                        if (record == null) {
+                            Log.w(TAG, "xz kws: VOICE_RECOGNITION open failed");
+                            return;
+                        }
+                        continue;
+                    }
+                } else {
+                    silent = 0;
+                }
+                if (n == frameLen) {
+                    int idx = PvWake.process(handle, frame);
+                    if (idx >= 0) {
+                        hit = wakeWord;
+                        Log.i(TAG, "xz kws hit: " + hit + " engine=porcupine idx=" + idx);
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "xz kws pv loop exit: " + e.getClass().getSimpleName() + " " + e.getMessage());
+        } finally {
+            if (record != null) {
+                try { record.stop(); } catch (Exception ignored) {}
+                try { record.release(); } catch (Exception ignored) {}
+            }
+            rec = null;
+            PvWake.delete(handle);
+            running = false;
+            if (thread == Thread.currentThread()) thread = null;
+        }
+        if (hit.length() > 0) {
+            try {
+                cb.onKeyword(hit);
+            } catch (Exception e) {
+                Log.w(TAG, "xz kws cb err", e);
+            }
+        }
+    }
+
     static KeywordSpotter newSpotter(File dir) {
         FeatureConfig feat = new FeatureConfig(16000, 80, 0.0f);
         OnlineTransducerModelConfig trans = new OnlineTransducerModelConfig(
@@ -269,6 +377,7 @@ final class Kws {
      * adb: am start-foreground-service -n com.cc10.assistant/.AssistantService --es xz_kws_file /sdcard/a.wav
      */
     static String detectFile(Context ctx, String path, String wakeWord) {
+        if (WakeWords.isPorcupine(ctx)) return detectFilePv(ctx, path);
         File dir = KwsModel.ensure(ctx);
         if (dir == null) return "no model";
         WakeWords.install(dir, wakeWord);
@@ -303,6 +412,34 @@ final class Kws {
         } finally {
             try { if (stream != null) stream.release(); } catch (Exception ignored) {}
             try { if (spotter != null) spotter.release(); } catch (Exception ignored) {}
+        }
+    }
+
+    /** Porcupine 离线自检：拿 16k/单声道/16bit wav 走一遍引擎，按 512 样本切帧。 */
+    static String detectFilePv(Context ctx, String path) {
+        long handle = 0;
+        try {
+            File f = new File(path);
+            if (!f.isFile()) return "no file: " + path;
+            short[] pcm = readWav16k(f);
+            if (pcm == null) return "bad wav (need 16k/mono/16bit)";
+            handle = PvWake.init(ctx, WakeWords.PV_PPN, WakeWords.pvSensitivity(ctx));
+            int frameLen = PvWake.frameLength();
+            short[] frame = new short[frameLen];
+            for (int i = 0; i + frameLen <= pcm.length; i += frameLen) {
+                System.arraycopy(pcm, i, frame, 0, frameLen);
+                int idx = PvWake.process(handle, frame);
+                if (idx >= 0) {
+                    Log.i(TAG, "xz kws file hit: " + WakeWords.PV_WAKE + " @" + i);
+                    return WakeWords.PV_WAKE;
+                }
+            }
+            return "(no hit)";
+        } catch (Throwable e) {
+            Log.w(TAG, "xz pv detectFile failed", e);
+            return "error: " + e;
+        } finally {
+            PvWake.delete(handle);
         }
     }
 

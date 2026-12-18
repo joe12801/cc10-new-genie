@@ -20,9 +20,10 @@ export MSYS_NO_PATHCONV=1
 ADB="adb -s $SER"
 
 mkdir -p "$DST/src/com/cc10"
-rm -rf "$DST/src/com/cc10/xiaozhi"
-mkdir -p "$DST/src/com/cc10/xiaozhi"
+rm -rf "$DST/src/com/cc10/xiaozhi" "$DST/src/ai"
+mkdir -p "$DST/src/com/cc10/xiaozhi" "$DST/src/ai/picovoice/porcupine"
 cp "$SRC/src/com/cc10/xiaozhi/"*.java "$DST/src/com/cc10/xiaozhi/"
+cp "$SRC/src/ai/picovoice/porcupine/"*.java "$DST/src/ai/picovoice/porcupine/"
 cp "$SRC/AndroidManifest.xml" "$DST/"
 cp "$SRC/build.sh" "$DST/build.sh"
 cp "$SRC/wake.wav" "$DST/wake.wav"
